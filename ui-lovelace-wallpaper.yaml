@@ -1,0 +1,19 @@
+title: Home
+views:
+  - type: custom:grid-layout
+    path: layout
+    title: Panel
+    theme: ios-dark-mode
+    background:
+      opacity: 70
+      alignment: center
+      size: cover
+      repeat: no-repeat
+      attachment: fixed
+      image: "{{ states('input_text.dashboard_wallpaper_url') }}"
+    layout:
+      width: 2160
+      height: 1620
+      grid-template-columns: 25% 75%
+      grid-template-rows: 55% 45%
+    cards: []

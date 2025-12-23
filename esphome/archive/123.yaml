@@ -1,0 +1,32 @@
+esphome:
+  name: 123
+  friendly_name: 123
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+# Enable logging
+logger:
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: "mMGtC8+jPh1qYArOhYRqsiAjYZl64e6yTBA4zPESDEM="
+
+ota:
+  - platform: esphome
+    password: "dab4cff0fc9fcb2271de7dc1e72c0111"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "123 Fallback Hotspot"
+    password: "AC83eNDMZLPq"
+
+captive_portal:
+    

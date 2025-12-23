@@ -1,0 +1,111 @@
+set_living_room_boost_based_on_temp:
+  alias: Set Living Room Timed Boost
+  sequence:
+    - variables:
+        current_temp: "{{ states('sensor.livingroom_room_temperature') | float(0) }}"
+        target_temp: "{{ states('sensor.livingroom_target_temperature') | float(0) }}"
+        diff: "{{ target_temp - current_temp }}"
+        estimated_heating_rate: 0.3 # Degrees Celsius per minute (Adjust this based on your heater and room)
+        safety_margin_minutes: 2 # Adjust as needed
+        needed_boost_minutes: >-
+          {% if diff > 0 and estimated_heating_rate > 0 %}
+            {{ ((diff / estimated_heating_rate) + safety_margin_minutes) | round(0) | int }}
+          {% else %}
+            0
+          {% endif %}
+        boost_offset: "{{ (diff * 2) | round(2) | float }}"  # Adjust multiplier as needed
+    - service: esphome.livingroom_set_livingroom_thermostat_temperature_boost_offset
+      data:
+        boost_offset: "{{ boost_offset }}"
+        length_minutes: "{{ needed_boost_minutes }}"
+
+set_bedroom_boost_based_on_temp:
+  alias: Set Bedroom Timed Boost
+  sequence:
+    - variables:
+        current_temp: "{{ states('sensor.bedroom_room_temperature') | float(0) }}"
+        target_temp: "{{ states('sensor.bedroom_target_temperature') | float(0) }}"
+        diff: "{{ target_temp - current_temp }}"
+        estimated_heating_rate: 0.3 # Degrees Celsius per minute (Adjust this based on your heater and room)
+        safety_margin_minutes: 2 # Adjust as needed
+        needed_boost_minutes: >-
+          {% if diff > 0 and estimated_heating_rate > 0 %}
+            {{ ((diff / estimated_heating_rate) + safety_margin_minutes) | round(0) | int }}
+          {% else %}
+            0
+          {% endif %}
+        boost_offset: "{{ (diff * 2) | round(2) | float }}"  # Adjust multiplier as needed
+    - service: esphome.bedroom_set_bedroom_thermostat_temperature_boost_offset
+      data:
+        boost_offset: "{{ boost_offset }}"
+        length_minutes: "{{ needed_boost_minutes }}"
+
+bedroom_thermostat_max:
+  alias: Bedroom Thermostat MAX (25°C for 30min)
+  sequence:
+    - variables:
+        saved_temp: "{{ states('input_number.bedroom_desired_temp') | float(20) }}"
+    - service: input_number.set_value
+      target:
+        entity_id: input_number.bedroom_desired_temp
+      data:
+        value: 25
+    - delay:
+        minutes: 30
+    - service: input_number.set_value
+      target:
+        entity_id: input_number.bedroom_desired_temp
+      data:
+        value: "{{ saved_temp }}"
+  mode: restart
+
+livingroom_thermostat_max:
+  alias: Living Room Thermostat MAX (25°C for 30min)
+  sequence:
+    - variables:
+        saved_temp: "{{ states('input_number.livingroom_desired_temp') | float(20) }}"
+    - service: input_number.set_value
+      target:
+        entity_id: input_number.livingroom_desired_temp
+      data:
+        value: 25
+    - delay:
+        minutes: 30
+    - service: input_number.set_value
+      target:
+        entity_id: input_number.livingroom_desired_temp
+      data:
+        value: "{{ saved_temp }}"
+  mode: restart
+
+volvo_climate_start:
+  alias: Start Volvo Climate
+  sequence:
+    - service: button.press
+      target:
+        entity_id: button.volvo_ex30_climatization_start
+    - service: input_datetime.set_datetime
+      target:
+        entity_id: input_datetime.volvo_climate_start_time
+      data:
+        datetime: "{{ now().isoformat() }}"
+    - service: input_boolean.turn_on
+      target:
+        entity_id: input_boolean.volvo_climate_active
+    - delay:
+        minutes: 30
+    - service: input_boolean.turn_off
+      target:
+        entity_id: input_boolean.volvo_climate_active
+  mode: restart
+
+volvo_climate_stop:
+  alias: Stop Volvo Climate
+  sequence:
+    - service: input_boolean.turn_off
+      target:
+        entity_id: input_boolean.volvo_climate_active
+    - service: button.press
+      target:
+        entity_id: button.volvo_ex30_climatization_stop
+  mode: restart

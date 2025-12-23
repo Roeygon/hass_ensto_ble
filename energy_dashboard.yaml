@@ -1,0 +1,186 @@
+# Energy Statistics Dashboard
+# To add this dashboard:
+# 1. Go to Settings → Dashboards → Add Dashboard
+# 2. Choose "New dashboard from scratch"
+# 3. Name it "Energy Statistics"
+# 4. Click the three dots menu → "Edit in YAML"
+# 5. Copy and paste the content below
+
+views:
+  - title: Energy Overview
+    path: energy-overview
+    icon: mdi:lightning-bolt
+    cards:
+      # Summary Cards
+      - type: horizontal-stack
+        cards:
+          - type: entity
+            entity: sensor.living_room_daily_energy
+            name: Living Room Today
+            icon: mdi:radiator
+
+          - type: entity
+            entity: sensor.bedroom_daily_energy
+            name: Bedroom Today
+            icon: mdi:radiator
+
+      # Cost Cards
+      - type: horizontal-stack
+        cards:
+          - type: entity
+            entity: sensor.living_room_total_cost
+            name: Living Room Cost
+            icon: mdi:currency-eur
+
+          - type: entity
+            entity: sensor.bedroom_total_cost
+            name: Bedroom Cost
+            icon: mdi:currency-eur
+
+          - type: entity
+            entity: sensor.total_heating_cost
+            name: Total Cost
+            icon: mdi:currency-eur
+
+      # Energy Gauges
+      - type: horizontal-stack
+        cards:
+          - type: gauge
+            entity: sensor.living_room_daily_energy
+            name: Living Room
+            min: 0
+            max: 15
+            needle: true
+            segments:
+              - from: 0
+                color: '#28a745'
+              - from: 8
+                color: '#ffc107'
+              - from: 12
+                color: '#dc3545'
+
+          - type: gauge
+            entity: sensor.bedroom_daily_energy
+            name: Bedroom
+            min: 0
+            max: 10
+            needle: true
+            segments:
+              - from: 0
+                color: '#28a745'
+              - from: 5
+                color: '#ffc107'
+              - from: 8
+                color: '#dc3545'
+
+      # Current Power Usage
+      - type: entities
+        title: Current Power Usage
+        entities:
+          - entity: sensor.living_room_heater_power
+            name: Living Room Power
+          - entity: binary_sensor.livingroom_relay_state
+            name: Living Room Relay
+          - entity: sensor.bedroom_heater_power
+            name: Bedroom Power
+          - entity: binary_sensor.bedroom_relay_state
+            name: Bedroom Relay
+
+      # Boost Status
+      - type: entities
+        title: Boost Status
+        entities:
+          - entity: binary_sensor.livingroom_boost_active
+            name: Living Room Boost Active
+          - entity: sensor.livingroom_temperature_boost_offset
+            name: Living Room Boost Offset
+          - entity: sensor.living_room_boost_hours_today
+            name: Living Room Boost Hours Today
+          - entity: sensor.living_room_boost_count_today
+            name: Living Room Boost Activations
+          - type: divider
+          - entity: binary_sensor.bedroom_boost_active
+            name: Bedroom Boost Active
+          - entity: sensor.bedroom_temperature_boost_offset
+            name: Bedroom Boost Offset
+          - entity: sensor.bedroom_boost_hours_today
+            name: Bedroom Boost Hours Today
+          - entity: sensor.bedroom_boost_count_today
+            name: Bedroom Boost Activations
+
+      # Temperature Status
+      - type: entities
+        title: Temperature Status
+        entities:
+          - entity: sensor.livingroom_room_temperature
+            name: Living Room Temperature
+          - entity: climate.livingroom_thermostat
+            name: Living Room Target
+            attribute: temperature
+          - type: divider
+          - entity: sensor.bedroom_room_temperature
+            name: Bedroom Temperature
+          - entity: climate.bedroom_thermostat
+            name: Bedroom Target
+            attribute: temperature
+
+  - title: History & Graphs
+    path: energy-history
+    icon: mdi:chart-line
+    cards:
+      # Energy Consumption Graph
+      - type: history-graph
+        title: Energy Consumption (Last 24h)
+        hours_to_show: 24
+        entities:
+          - entity: sensor.living_room_heater_power
+            name: Living Room Power
+          - entity: sensor.bedroom_heater_power
+            name: Bedroom Power
+
+      # Daily Energy History
+      - type: history-graph
+        title: Daily Energy (Last 7 days)
+        hours_to_show: 168
+        entities:
+          - entity: sensor.living_room_daily_energy
+            name: Living Room
+          - entity: sensor.bedroom_daily_energy
+            name: Bedroom
+
+      # Boost History
+      - type: history-graph
+        title: Boost Activity (Last 24h)
+        hours_to_show: 24
+        entities:
+          - entity: binary_sensor.livingroom_boost_active
+            name: Living Room Boost
+          - entity: binary_sensor.bedroom_boost_active
+            name: Bedroom Boost
+
+      # Temperature vs Target
+      - type: history-graph
+        title: Temperature & Target (Last 24h)
+        hours_to_show: 24
+        entities:
+          - entity: sensor.livingroom_room_temperature
+            name: Living Room Temp
+          - entity: sensor.bedroom_room_temperature
+            name: Bedroom Temp
+
+      # Statistics Cards
+      - type: statistic
+        entity: sensor.living_room_daily_energy
+        name: Living Room Energy Stats
+        period:
+          calendar:
+            period: week
+        stat_type: mean
+
+      - type: statistic
+        entity: sensor.bedroom_daily_energy
+        name: Bedroom Energy Stats
+        period:
+          calendar:
+            period: week
+        stat_type: mean

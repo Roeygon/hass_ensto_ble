@@ -1,0 +1,280 @@
+ 
+# Loads default set of integrations. Do not remove.
+default_config:
+
+# Home Assistant Core Configuration
+homeassistant:
+  auth_providers:
+    - type: homeassistant
+    - type: trusted_networks
+      trusted_networks:
+        - 192.168.50.0/24
+        - fe80::/10
+        - 2a0b:5c81:2a:b400::/64
+      allow_bypass_login: true
+
+# HTTP Configuration - IP whitelisting for iPad kiosk
+http:
+  ip_ban_enabled: true
+  login_attempts_threshold: 10
+  use_x_forwarded_for: true
+  trusted_proxies:
+    - 192.168.50.140
+    - fe80::ca6:fabe:a415:7cf8/128
+    - 2a0b:5c81:2a:b400::/64
+
+# Load frontend themes from the themes folder
+frontend:
+  themes: !include_dir_merge_named themes
+
+# Dashboards
+lovelace:
+  mode: storage
+
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+
+pyscript:
+  allow_all_imports: true
+  hass_is_global: true
+
+input_text:
+  full_dynamic_greeting_md:
+    name: Full Dynamic Greeting
+    max: 255
+    mode: text
+
+input_number:
+  livingroom_desired_temp:
+    name: Living Room Desired Temperature
+    min: 15
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer
+
+  bedroom_desired_temp:
+    name: Bedroom Desired Temperature
+    min: 15
+    max: 25
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer
+
+  workday_temp_reduction:
+    name: Workday Temperature Reduction
+    min: 0
+    max: 5
+    step: 0.5
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer-minus
+
+  bedroom_temp_before_max:
+    name: Bedroom Temperature Before MAX
+    min: 15
+    max: 25
+    step: 0.5
+    initial: 20
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer
+
+  livingroom_temp_before_max:
+    name: Living Room Temperature Before MAX
+    min: 15
+    max: 25
+    step: 0.5
+    initial: 20
+    unit_of_measurement: "°C"
+    icon: mdi:thermometer
+
+  electricity_price_per_kwh:
+    name: Electricity Price per kWh
+    min: 0
+    max: 1
+    step: 0.001
+    initial: 0.092
+    unit_of_measurement: "€/kWh"
+    icon: mdi:currency-eur
+
+input_boolean:
+  bedroom_max_mode:
+    name: Bedroom MAX Mode
+    icon: mdi:fire
+
+  livingroom_max_mode:
+    name: Living Room MAX Mode
+    icon: mdi:fire
+
+  enable_smart_scheduling:
+    name: Enable Smart Scheduling
+    initial: on
+    icon: mdi:calendar-clock
+
+  volvo_climate_active:
+    name: Volvo Climate Active
+    initial: off
+    icon: mdi:air-conditioner
+
+input_datetime:
+  volvo_climate_start_time:
+    name: Volvo Climate Start Time
+    has_date: true
+    has_time: true
+
+
+recorder:
+  purge_keep_days: 3
+  commit_interval: 30
+  auto_purge: true
+  auto_repack: true
+  exclude:
+    entity_globs:
+      - "sensor.*_rssi"
+      - "sensor.*_battery"
+      - "sensor.*_linkquality"
+      - "sensor.*_voltage"
+      - "sensor.*_power"
+      - "sensor.*_energy"
+      - "sensor.*_update*"
+    domains:
+      - update
+      - sun
+    entities:
+      - sensor.time
+      - sensor.date
+      - sensor.time_of_day_greeting
+      - sensor.owm_onecall_raw
+
+
+template:
+  # This is your Time of Day Greeting Sensor
+  - sensor:
+      - name: "Time of Day Greeting"
+        unique_id: time_of_day_greeting_sensor
+        state: >
+          {% set hour = now().hour %}
+          {% if hour >= 6 and hour < 12 %}
+            morning
+          {% elif hour >= 12 and hour < 18 %}
+            afternoon
+          {% elif hour >= 18 and hour < 21 %}
+            evening
+          {% else %}
+            night
+          {% endif %}
+
+  # This is your Full Dynamic Greeting Sensor
+  - trigger:
+      - platform: time
+        at: "00:00:00"
+      - platform: state
+        entity_id: sensor.time_of_day_greeting
+      - platform: time_pattern
+        minutes: "/15"
+      - platform: state
+        entity_id: weather.forecast_home
+    sensor:
+      - name: "Full Dynamic Greeting Trigger"
+        unique_id: full_dynamic_greeting_trigger
+        state: "{{ now().isoformat() }}"
+
+  - binary_sensor:
+      - name: "Low Battery Alert"
+        unique_id: low_battery_alert_sensor
+        state: >
+          {% set threshold = 20 %}
+          {% set low_batteries = states.sensor
+            | selectattr('attributes.device_class', 'defined')
+            | selectattr('attributes.device_class', 'eq', 'battery')
+            | selectattr('state', 'match', '^\d+$')
+            | map(attribute='state')
+            | map('int', default=0)
+            | select('lt', threshold)
+            | list %}
+          {{ low_batteries | length > 0 }}
+        attributes:
+          low_battery_threshold: 20
+          low_battery_devices: >
+            {% set threshold = 20 %}
+            {% set low_batteries = states.sensor
+              | selectattr('attributes.device_class', 'defined')
+              | selectattr('attributes.device_class', 'eq', 'battery')
+              | selectattr('state', 'match', '^\d+$')
+              | selectattr('state', 'lt', threshold | string)
+              | map(attribute='name')
+              | list %}
+            {{ low_batteries | join(', ') }}
+
+  - sensor:
+      - name: full_dynamic_greeting_internal
+        unique_id: full_dynamic_greeting_internal
+        state: "idle"
+        attributes:
+          full_markdown: ""
+
+      - name: "Volvo Climate Timer"
+        unique_id: volvo_climate_timer_sensor
+        state: >
+          {% if is_state('input_boolean.volvo_climate_active', 'on') %}
+            {% set start = states('input_datetime.volvo_climate_start_time') %}
+            {% if start not in ['unknown', 'unavailable'] %}
+              {% set elapsed = (as_timestamp(now()) - as_timestamp(start)) | int %}
+              {% set remaining = (1800 - elapsed) | int %}
+              {% if remaining > 0 %}
+                {% set mins = (remaining // 60) | int %}
+                {% set secs = (remaining % 60) | int %}
+                {{ mins }}:{{ '%02d' | format(secs) }}
+              {% else %}
+                0:00
+              {% endif %}
+            {% else %}
+              30:00
+            {% endif %}
+          {% else %}
+            off
+          {% endif %}
+
+  - sensor:
+      - name: full_dynamic_greeting
+        unique_id: full_dynamic_greeting
+        state: "{{ states('sensor.time_of_day_greeting') }}"
+        attributes:
+          full_markdown: "{{ state_attr('sensor.full_dynamic_greeting_internal', 'full_markdown') }}"
+
+
+      # Total Heating Cost - sum of both rooms
+      - name: "Total Heating Cost"
+        unique_id: total_heating_cost
+        unit_of_measurement: "€"
+        state: >
+          {{ (states('sensor.living_room_heater_total_cost') | float(0) + states('sensor.bedroom_heater_total_cost') | float(0)) | round(2) }}
+
+      - name: "OWM Hourly Forecast"
+        unique_id: owm_hourly_forecast
+        state: "{{ state_attr('sensor.owm_onecall_raw', 'hourly') | length if state_attr('sensor.owm_onecall_raw', 'hourly') else 0 }}"
+        attributes:
+          hourly: >
+            {{ state_attr('sensor.owm_onecall_raw', 'hourly')[:12] if state_attr('sensor.owm_onecall_raw', 'hourly') else [] }}
+
+
+rest:
+  - resource: https://api.openweathermap.org/data/3.0/onecall?lat=61.5312606&lon=23.5962056&units=metric&exclude=minutely,alerts&appid=cb2c83318ff760d622c65bfc1a8f8244
+    scan_interval: 1800  # every 30 minutes = 48 calls/day
+    timeout: 30
+    verify_ssl: true
+    sensor:
+      - name: "OWM Onecall Raw"
+        unique_id: owm_onecall_raw
+        value_template: >-
+          {{ value_json.current.dt | default('unavailable') }}
+        json_attributes:
+          - current
+          - hourly
+          - daily
+
+# Energy tracking is now built into hass_ensto_ble integration:
+# - sensor.living_room_heater_energy_consumption
+# - sensor.bedroom_heater_energy_consumption
+# - sensor.living_room_heater_total_cost
+# - sensor.bedroom_heater_total_cost

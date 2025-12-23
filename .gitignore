@@ -1,0 +1,50 @@
+# Secrets and sensitive data
+secrets.yaml
+ip_bans.yaml
+known_devices.yaml
+
+# Database files
+*.db
+*.db-shm
+*.db-wal
+home-assistant.log*
+home-assistant_v2.db*
+
+# Storage directory (contains tokens and auto-generated data)
+.storage/
+.cloud/
+
+# Log files
+*.log
+OZW_Log.txt
+
+# Temporary files
+*.pid
+*.xml
+*.csr
+*.crt
+*.key
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Backup files
+*.backup
+*.bak
+
+# ESPHome secrets
+esphome/secrets.yaml
+
+# Node modules (if using custom panels)
+node_modules/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db

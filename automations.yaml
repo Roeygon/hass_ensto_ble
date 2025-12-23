@@ -1,0 +1,508 @@
+- id: '1746727513975'
+  alias: Blinds weekdays open
+  description: ''
+  triggers:
+  - trigger: time
+    at: 07:15:00
+  conditions:
+  - condition: time
+    weekday:
+    - mon
+    - tue
+    - wed
+    - thu
+    - fri
+  - condition: state
+    entity_id: input_boolean.input_boolean_sleep_focus_mode
+    state: 'off'
+  actions:
+  - device_id: d1c0a095e62b90e3faf7b8ae36eda8b9
+    domain: cover
+    entity_id: 8e772836199ca3e493164b4f9a551097
+    type: set_tilt_position
+    position: 40
+  mode: single
+- id: '1755529445212'
+  alias: 2AM nightly reboot
+  description: ''
+  triggers:
+  - trigger: time
+    at: 02:00:00
+    weekday:
+    - mon
+    - tue
+    - wed
+    - thu
+    - fri
+    - sat
+    - sun
+  conditions: []
+  actions:
+  - action: homeassistant.restart
+    data: {}
+  mode: single
+- id: '1757617908395'
+  alias: Blinds 20%
+  description: ''
+  triggers: []
+  conditions: []
+  actions:
+  - device_id: d1c0a095e62b90e3faf7b8ae36eda8b9
+    domain: cover
+    entity_id: 8e772836199ca3e493164b4f9a551097
+    type: set_tilt_position
+    position: 20
+  mode: single
+- id: '1757617997293'
+  alias: Blinds 70%
+  description: ''
+  triggers: []
+  conditions: []
+  actions:
+  - device_id: d1c0a095e62b90e3faf7b8ae36eda8b9
+    domain: cover
+    entity_id: 8e772836199ca3e493164b4f9a551097
+    type: set_tilt_position
+    position: 75
+  mode: single
+- id: '1757618031192'
+  alias: Blinds Close
+  description: ''
+  triggers: []
+  conditions: []
+  actions:
+  - device_id: d1c0a095e62b90e3faf7b8ae36eda8b9
+    domain: cover
+    entity_id: 8e772836199ca3e493164b4f9a551097
+    type: close_tilt
+  mode: single
+- id: '1759500000001'
+  alias: Blinds Close at Sunset
+  description: Close blinds at sunset time
+  triggers:
+  - trigger: sun
+    event: sunset
+    offset: -00:10:00
+  conditions: []
+  actions:
+  - device_id: d1c0a095e62b90e3faf7b8ae36eda8b9
+    domain: cover
+    entity_id: 8e772836199ca3e493164b4f9a551097
+    type: close_tilt
+  mode: single
+- alias: Update Full Dynamic Greeting
+  id: update_full_dynamic_greeting
+  trigger:
+  - platform: time_pattern
+    minutes: /10
+  - platform: state
+    entity_id:
+    - sensor.owm_hourly_forecast
+    - weather.forecast_home
+    - sensor.front_temperature_2
+    - sensor.front_humidity_2
+  - platform: homeassistant
+    event: start
+  action:
+  - service: pyscript.full_dynamic_greeting_update
+  mode: restart
+- alias: Update Dashboard Wallpaper
+  id: update_dashboard_wallpaper
+  description: Change dashboard wallpaper based on time of day and weather
+  trigger:
+  - platform: state
+    entity_id: sensor.time_of_day_greeting
+  - platform: state
+    entity_id: sensor.openweathermap_condition
+  - platform: homeassistant
+    event: start
+  action:
+  - service: pyscript.update_dashboard_wallpaper
+  mode: restart
+- id: '1760000000001'
+  alias: iPad Screen On - Motion Detected
+  description: Turn on iPad screen when motion detected
+  triggers:
+  - trigger: state
+    entity_id: binary_sensor.motion_sensor_01
+    to: 'on'
+  conditions: []
+  actions:
+  - action: notify.mobile_app_roeys_ipad
+    data:
+      message: command_screen_on
+  mode: restart
+- id: '1760000000003'
+  alias: iPad Open Ring Dashboard - Doorbell
+  description: Open Ring dashboard on iPad when doorbell rings
+  triggers:
+  - trigger: state
+    entity_id: event.front_doorbell_ding
+    to:
+  conditions: []
+  actions:
+  - action: notify.mobile_app_roeys_ipad
+    data:
+      message: command_webview
+      data:
+        url: https://ring.com/live
+  mode: single
+- id: smart_thermostat_periodic_control
+  alias: Smart Thermostat - Periodic Control
+  description: Run smart thermostat control every 5 minutes (only when devices are
+    connected)
+  triggers:
+  - trigger: time_pattern
+    minutes: /5
+  - trigger: homeassistant
+    event: start
+  - trigger: state
+    entity_id:
+    - input_number.livingroom_desired_temp
+    - input_number.bedroom_desired_temp
+    - input_number.workday_temp_reduction
+  - trigger: state
+    entity_id:
+    - binary_sensor.bedroom_connection_status
+    - binary_sensor.livingroom_connection_status
+    to: 'on'
+  conditions:
+  - condition: or
+    conditions:
+    - condition: state
+      entity_id: binary_sensor.bedroom_connection_status
+      state: 'on'
+    - condition: state
+      entity_id: binary_sensor.livingroom_connection_status
+      state: 'on'
+  actions:
+  - service: pyscript.smart_thermostat_control
+    data:
+      room: all
+  mode: restart
+- id: thermostat_off_button_bedroom
+  alias: Thermostat OFF Button - Bedroom
+  description: Turn off bedroom thermostat when OFF is requested
+  triggers:
+  - trigger: state
+    entity_id: input_number.bedroom_desired_temp
+    to: '15.0'
+  conditions: []
+  actions:
+  - service: climate.turn_off
+    target:
+      entity_id: climate.bedroom_thermostat
+  mode: single
+- id: thermostat_off_button_livingroom
+  alias: Thermostat OFF Button - Living Room
+  description: Turn off living room thermostat when OFF is requested
+  triggers:
+  - trigger: state
+    entity_id: input_number.livingroom_desired_temp
+    to: '15.0'
+  conditions: []
+  actions:
+  - service: climate.turn_off
+    target:
+      entity_id: climate.livingroom_thermostat
+  mode: single
+- id: thermostat_max_bedroom
+  alias: Thermostat MAX - Bedroom
+  description: Set bedroom thermostat to 25°C for 30 minutes when MAX button pressed
+  triggers:
+  - trigger: state
+    entity_id: input_boolean.bedroom_max_mode
+    to: 'on'
+  conditions: []
+  actions:
+  - data:
+      value: '{{ states(''input_number.bedroom_desired_temp'') }}'
+    target:
+      entity_id: input_number.bedroom_temp_before_max
+    action: input_number.set_value
+  - data:
+      value: 25
+    target:
+      entity_id: input_number.bedroom_desired_temp
+    action: input_number.set_value
+  - delay:
+      minutes: 30
+  - data:
+      value: '{{ states(''input_number.bedroom_temp_before_max'') }}'
+    target:
+      entity_id: input_number.bedroom_desired_temp
+    action: input_number.set_value
+  - target:
+      entity_id: input_boolean.bedroom_max_mode
+    action: input_boolean.turn_off
+  mode: restart
+- id: thermostat_max_livingroom
+  alias: Thermostat MAX - Living Room
+  description: Set living room thermostat to 25°C for 30 minutes when MAX button pressed
+  triggers:
+  - trigger: state
+    entity_id: input_boolean.livingroom_max_mode
+    to: 'on'
+  conditions: []
+  actions:
+  - data:
+      value: '{{ states(''input_number.livingroom_desired_temp'') }}'
+    target:
+      entity_id: input_number.livingroom_temp_before_max
+    action: input_number.set_value
+  - data:
+      value: 25
+    target:
+      entity_id: input_number.livingroom_desired_temp
+    action: input_number.set_value
+  - delay:
+      minutes: 30
+  - data:
+      value: '{{ states(''input_number.livingroom_temp_before_max'') }}'
+    target:
+      entity_id: input_number.livingroom_desired_temp
+    action: input_number.set_value
+  - target:
+      entity_id: input_boolean.livingroom_max_mode
+    action: input_boolean.turn_off
+  mode: restart
+- id: thermostat_max_bedroom_off
+  alias: Thermostat MAX OFF - Bedroom
+  description: Restore temperature when MAX button is manually turned off
+  triggers:
+  - trigger: state
+    entity_id: input_boolean.bedroom_max_mode
+    to: 'off'
+  conditions:
+  - condition: template
+    value_template: '{{ states(''input_number.bedroom_temp_before_max'') not in [''unknown'',
+      ''unavailable''] }}'
+  actions:
+  - data:
+      value: '{{ states(''input_number.bedroom_temp_before_max'') }}'
+    target:
+      entity_id: input_number.bedroom_desired_temp
+    action: input_number.set_value
+  mode: restart
+- id: thermostat_max_livingroom_off
+  alias: Thermostat MAX OFF - Living Room
+  description: Restore temperature when MAX button is manually turned off
+  triggers:
+  - trigger: state
+    entity_id: input_boolean.livingroom_max_mode
+    to: 'off'
+  conditions: []
+  actions:
+  - data:
+      value: '{{ states(''input_number.livingroom_temp_before_max'') }}'
+    target:
+      entity_id: input_number.livingroom_desired_temp
+    action: input_number.set_value
+  mode: single
+- id: volvo_climate_timer_check
+  alias: Volvo Climate - Auto Turn Off After 30 Min
+  description: Turn off climate indicator when 30 minutes have elapsed
+  triggers:
+  - trigger: time_pattern
+    minutes: /1
+  conditions:
+  - condition: state
+    entity_id: input_boolean.volvo_climate_active
+    state: 'on'
+  - condition: template
+    value_template: "{% set start = states('input_datetime.volvo_climate_start_time')
+      %} {% if start not in ['unknown', 'unavailable'] %}\n  {{ (as_timestamp(now())
+      - as_timestamp(start)) >= 1800 }}\n{% else %}\n  false\n{% endif %}"
+  actions:
+  - action: input_boolean.turn_off
+    target:
+      entity_id: input_boolean.volvo_climate_active
+  mode: single
+- id: '1763307368307'
+  alias: Focus miniplug on
+  description: ''
+  triggers:
+  - type: turned_on
+    device_id: e2a5809a805b4772d5ffcce7985e933b
+    entity_id: 3fea0a11ea8b6ff8435ab445aa0184d4
+    domain: binary_sensor
+    trigger: device
+  conditions: []
+  actions:
+  - type: turn_on
+    device_id: af1544b720d707d108865c94def036db
+    entity_id: 41c2994397c3460bf87176732ea9d3db
+    domain: switch
+  mode: single
+- id: '1763307445675'
+  alias: Focus miniplug off
+  description: ''
+  triggers:
+  - type: turned_off
+    device_id: e2a5809a805b4772d5ffcce7985e933b
+    entity_id: 3fea0a11ea8b6ff8435ab445aa0184d4
+    domain: binary_sensor
+    trigger: device
+  conditions: []
+  actions:
+  - type: turn_off
+    device_id: af1544b720d707d108865c94def036db
+    entity_id: 41c2994397c3460bf87176732ea9d3db
+    domain: switch
+  mode: single
+- id: calibrate_livingroom_ensto_ble
+  alias: Calibrate Living Room Sensor (Ensto BLE)
+  description: Calibrate thermostat internal sensor to match external room sensor
+    every 15 minutes
+  trigger:
+  - platform: time_pattern
+    minutes: /15
+  condition: []
+  action:
+  - variables:
+      external_temp: '{{ states(''sensor.livingroom_temperature'') | float(0) }}'
+      internal_temp: '{{ states(''sensor.living_room_heater_room_temperature'') |
+        float(0) }}'
+      current_calibration: '{{ states(''number.living_room_heater_room_sensor_calibration'')
+        | float(0) }}'
+      raw_temp: '{{ internal_temp - current_calibration }}'
+      new_calibration: '{{ (external_temp - raw_temp) | round(1) }}'
+  - service: number.set_value
+    target:
+      entity_id: number.living_room_heater_room_sensor_calibration
+    data:
+      value: '{{ new_calibration }}'
+  mode: restart
+- id: calibrate_bedroom_ensto_ble
+  alias: Calibrate Bedroom Sensor (Ensto BLE)
+  description: Calibrate thermostat internal sensor to match external room sensor
+    every 15 minutes
+  trigger:
+  - platform: time_pattern
+    minutes: /15
+  condition: []
+  action:
+  - variables:
+      external_temp: '{{ states(''sensor.bedroom_temperature_2'') | float(0) }}'
+      internal_temp: '{{ states(''sensor.bedroom_heater_room_temperature'') | float(0)
+        }}'
+      current_calibration: '{{ states(''number.bedroom_heater_room_sensor_calibration'')
+        | float(0) }}'
+      raw_temp: '{{ internal_temp - current_calibration }}'
+      new_calibration: '{{ (external_temp - raw_temp) | round(1) }}'
+  - service: number.set_value
+    target:
+      entity_id: number.bedroom_heater_room_sensor_calibration
+    data:
+      value: '{{ new_calibration }}'
+  mode: restart
+- id: boost_control_livingroom_ensto_ble
+  alias: Living Room - Boost Control (Ensto BLE)
+  description: Check every 10 minutes if boost needed based on temperature difference
+  trigger:
+  - platform: time_pattern
+    minutes: /10
+  - platform: state
+    entity_id: sensor.living_room_heater_target_temperature
+  condition: []
+  action:
+  - variables:
+      external_temp: '{{ states(''sensor.livingroom_temperature'') | float(0) }}'
+      target_temp: '{{ states(''sensor.living_room_heater_target_temperature'') |
+        float(22) }}'
+      temp_diff: '{{ target_temp - external_temp }}'
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: '{{ temp_diff > 1.0 }}'
+      sequence:
+      - service: number.set_value
+        target:
+          entity_id: number.living_room_heater_boost_temperature_offset
+        data:
+          value: 3.0
+      - service: number.set_value
+        target:
+          entity_id: number.living_room_heater_boost_duration
+        data:
+          value: 15
+      - service: switch.turn_on
+        target:
+          entity_id: switch.living_room_heater_boost_mode
+    - conditions:
+      - condition: template
+        value_template: '{{ temp_diff < -1.0 }}'
+      sequence:
+      - service: number.set_value
+        target:
+          entity_id: number.living_room_heater_boost_temperature_offset
+        data:
+          value: -3.0
+      - service: number.set_value
+        target:
+          entity_id: number.living_room_heater_boost_duration
+        data:
+          value: 15
+      - service: switch.turn_on
+        target:
+          entity_id: switch.living_room_heater_boost_mode
+    default:
+    - service: switch.turn_off
+      target:
+        entity_id: switch.living_room_heater_boost_mode
+  mode: restart
+- id: boost_control_bedroom_ensto_ble
+  alias: Bedroom - Boost Control (Ensto BLE)
+  description: Check every 10 minutes if boost needed based on temperature difference
+  trigger:
+  - platform: time_pattern
+    minutes: /10
+  - platform: state
+    entity_id: sensor.bedroom_heater_target_temperature
+  condition: []
+  action:
+  - variables:
+      external_temp: '{{ states(''sensor.bedroom_temperature_2'') | float(0) }}'
+      target_temp: '{{ states(''sensor.bedroom_heater_target_temperature'') | float(22)
+        }}'
+      temp_diff: '{{ target_temp - external_temp }}'
+  - choose:
+    - conditions:
+      - condition: template
+        value_template: '{{ temp_diff > 1.0 }}'
+      sequence:
+      - service: number.set_value
+        target:
+          entity_id: number.bedroom_heater_boost_temperature_offset
+        data:
+          value: 3.0
+      - service: number.set_value
+        target:
+          entity_id: number.bedroom_heater_boost_duration
+        data:
+          value: 15
+      - service: switch.turn_on
+        target:
+          entity_id: switch.bedroom_heater_boost_mode
+    - conditions:
+      - condition: template
+        value_template: '{{ temp_diff < -1.0 }}'
+      sequence:
+      - service: number.set_value
+        target:
+          entity_id: number.bedroom_heater_boost_temperature_offset
+        data:
+          value: -3.0
+      - service: number.set_value
+        target:
+          entity_id: number.bedroom_heater_boost_duration
+        data:
+          value: 15
+      - service: switch.turn_on
+        target:
+          entity_id: switch.bedroom_heater_boost_mode
+    default:
+    - service: switch.turn_off
+      target:
+        entity_id: switch.bedroom_heater_boost_mode
+  mode: restart
