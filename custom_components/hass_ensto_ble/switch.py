@@ -12,8 +12,10 @@ from homeassistant.util import dt as dt_util
 from datetime import datetime
 from .base_entity import EnstoBaseEntity
 from .const import DOMAIN, SCAN_INTERVAL, SIGNAL_DATETIME_UPDATE
+from .ensto_thermostat_manager import _BLEDiagLogger
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant,  # Home Assistant instance
@@ -240,7 +242,8 @@ class EnstoVacationModeSwitch(EnstoBaseEntity, SwitchEntity):
     async def async_turn_on(self, **kwargs) -> None:
         """Turn vacation mode on."""
         try:
-            settings = await self._manager.read_vacation_time()
+            # Force read even if previously marked unsupported (user explicit action)
+            settings = await self._manager.read_vacation_time(force=True)
             if settings:
                 await self._manager.write_vacation_time(
                     time_from=settings['time_from'],
@@ -263,7 +266,8 @@ class EnstoVacationModeSwitch(EnstoBaseEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs) -> None:
         """Turn vacation mode off."""
         try:
-            settings = await self._manager.read_vacation_time()
+            # Force read even if previously marked unsupported (user explicit action)
+            settings = await self._manager.read_vacation_time(force=True)
             if settings:
                 await self._manager.write_vacation_time(
                     time_from=settings['time_from'],
