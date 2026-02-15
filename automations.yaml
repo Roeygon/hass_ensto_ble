@@ -638,30 +638,28 @@
   mode: single
 
 # Bluetooth Proxy Health Monitor - Automatically restarts proxies and reloads integration
+# IMPORTANT: Has 30-minute cooldown to prevent reload loops
 - id: 'bt_proxy_health_monitor'
   alias: Bluetooth Proxy Health Monitor
-  description: Monitor ESP32 proxy status and auto-recover. Restarts proxies if offline, reloads Ensto BLE if heaters show hci0.
+  description: Monitor ESP32 proxy status and auto-recover. Restarts proxies if offline, reloads Ensto BLE if heaters show hci0. 30-min cooldown between actions.
   triggers:
-  # Check every 5 minutes
+  # Check every 15 minutes (not 5 - too aggressive)
   - trigger: time_pattern
-    minutes: "/5"
-  # When proxy goes offline
+    minutes: "/15"
+  # When proxy goes offline for 5+ minutes
   - trigger: state
     entity_id:
     - binary_sensor.esp_ensto_bedroom_status
     - binary_sensor.bluetooth_glinet_gl_s10_status
     to: 'off'
     for:
-      minutes: 2
-  # When heater proxy sensor shows hci0 (fallback adapter)
-  - trigger: template
+      minutes: 5
+  conditions:
+  # COOLDOWN: Only run if last triggered > 30 minutes ago (prevents reload loops)
+  - condition: template
     value_template: >
-      {{ 'hci0' in (states('sensor.bedroom_heater_bluetooth_proxy') | lower) or
-         'hci0' in (states('sensor.kitchen_heater_bluetooth_proxy') | lower) or
-         'hci0' in (states('sensor.living_room_heater_bluetooth_proxy') | lower) }}
-    for:
-      minutes: 3
-  conditions: []
+      {{ state_attr('automation.bluetooth_proxy_health_monitor', 'last_triggered') is none or
+         (now() - state_attr('automation.bluetooth_proxy_health_monitor', 'last_triggered')).total_seconds() > 1800 }}
   actions:
   - choose:
     # Case 1: Bedroom proxy offline - restart it
@@ -710,7 +708,21 @@
       sequence:
       - service: system_log.write
         data:
-          message: "BT Health: Proxies online but heaters using hci0 - reloading Ensto BLE"
+          message: "BT Health: Proxies online but heaters using hci0 - restarting proxies first"
+          level: warning
+      # First restart proxies (clears BLE bonds)
+      - service: button.press
+        target:
+          entity_id:
+          - button.esp_ensto_bedroom_restart
+          - button.bluetooth_glinet_gl_s10_restart
+      # Wait for proxies to boot
+      - delay:
+          seconds: 60
+      # Then reload integration
+      - service: system_log.write
+        data:
+          message: "BT Health: Reloading Ensto BLE integration"
           level: warning
       - service: homeassistant.reload_config_entry
         target:
