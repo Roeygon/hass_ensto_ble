@@ -291,23 +291,57 @@ button:
 - Safe mode boot button for recovery
 - Parallel compilation (4 cores)
 
-## Current Status (2026-02-15)
+## Current Status (2026-02-15 13:30)
 
 **Working:**
 - All 3 heaters connecting via ESP32 proxies (bedroom, gl-s10)
-- Proxy health monitoring automation active
-- ESPHome watchdog features enabled
+- Proxy health monitoring automation active (with 30-min cooldown)
+- ESPHome watchdog features enabled (memory monitoring, DEBUG logging)
 
 **Connections:**
 | Heater | Proxy | Typical RSSI |
 |--------|-------|--------------|
-| Bedroom | bedroom | -57 to -61 dBm |
+| Bedroom | bedroom | -60 dBm |
 | Living Room | gl-s10-14a9f4 | -67 dBm |
-| Kitchen | gl-s10-14a9f4 | -72 to -73 dBm |
+| Kitchen | gl-s10-14a9f4 | -75 dBm |
 
 **Pending:**
 - Vacation time errors still occur after integration reload (flag resets)
 - Consider persisting `_vacation_supported` to storage
+
+### 4. Health Monitor Loop Fix (2026-02-15)
+
+**Problem:** The proxy health monitor automation caused a destructive reload loop:
+```
+hci0 detected → reload integration → connections drop → hci0 detected → reload → LOOP
+```
+This ran every 5 minutes for 8+ hours (03:00-11:30), causing:
+- Constant "Unable to remove unknown service" warnings
+- `self.client` becoming `None` (connections never stabilized)
+- "Insufficient authorization" BLE bonding errors
+- Heaters stuck on hci0 fallback
+
+**Root Cause:** Automation was too aggressive with no cooldown between actions.
+
+**Solution:**
+| Before | After |
+|--------|-------|
+| Check every 5 min | Check every 15 min |
+| No cooldown | 30-minute cooldown between runs |
+| Reload immediately | Restart proxies first, wait 60s, then reload |
+| Proxy offline 2 min trigger | Proxy offline 5 min trigger |
+
+**Key Code Change (automations.yaml):**
+```yaml
+conditions:
+  # COOLDOWN: Only run if last triggered > 30 minutes ago
+  - condition: template
+    value_template: >
+      {{ state_attr('automation.bluetooth_proxy_health_monitor', 'last_triggered') is none or
+         (now() - state_attr('automation.bluetooth_proxy_health_monitor', 'last_triggered')).total_seconds() > 1800 }}
+```
+
+**Lesson Learned:** Auto-recovery automations need cooldowns to prevent cascade failures. Always give the system time to stabilize before retrying
 
 ## Files Modified
 
