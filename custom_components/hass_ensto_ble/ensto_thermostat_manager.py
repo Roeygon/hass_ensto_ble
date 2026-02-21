@@ -123,37 +123,30 @@ from .const import (
     ERROR_CODES_BYTE0,
     ERROR_CODES_BYTE1,
     ACTIVE_MODES,
+    EXTERNAL_CONTROL_MODES,
     MODE_MAP,
     CURRENCY_MAP,
     CURRENCY_SYMBOLS,
-    MANUFACTURER_NAME_UUID,
     DEVICE_NAME_UUID,
     MODEL_NUMBER_UUID,
     SOFTWARE_REVISION_UUID,
-    MANUFACTURING_DATE_UUID,
     HARDWARE_REVISION_UUID,
     DATE_AND_TIME_UUID,
     DAYLIGHT_SAVING_UUID,
     HEATING_MODE_UUID,
     BOOST_UUID,
-    POWER_CONTROL_CYCLE_UUID,
     FLOOR_LIMITS_UUID,
-    CHILD_LOCK_UUID,
     ADAPTIVE_TEMPERATURE_CONTROL_UUID,
-    FLOOR_SENSOR_TYPE_UUID,
     HEATING_POWER_UUID,
     FLOOR_AREA_UUID,
     CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID,
-    LED_BRIGHTNESS_UUID,
     ENERGY_UNIT_UUID,
-    ALARM_CODE_UUID,
     CALENDAR_CONTROL_UUID,
     CALENDAR_DAY_UUID,
     VACATION_TIME_UUID,
     CALENDAR_MODE_UUID,
     FACTORY_RESET_ID_UUID,
     MONITORING_DATA_UUID,
-    REAL_TIME_INDICATION_UUID,
     REAL_TIME_INDICATION_POWER_CONSUMPTION_UUID,
     FORCE_CONTROL_UUID,
 )
@@ -650,6 +643,21 @@ class EnstoThermostatManager:
             self.real_time_coordinator = EnstoRealTimeCoordinator(self)
         return self.real_time_coordinator
 
+    def supports_external_control(self) -> bool:
+        """Check if firmware supports external control (1.14+)."""
+        if not hasattr(self, 'sw_version') or not self.sw_version:
+            return False
+        try:
+            # Parse version like "1.14.0;..." -> 1.14
+            version_str = self.sw_version.split(';')[0]
+            parts = version_str.split('.')
+            major = int(parts[0])
+            minor = int(parts[1]) if len(parts) > 1 else 0
+            return (major, minor) >= (1, 14)
+        except (ValueError, IndexError):
+            _LOGGER.debug("Could not parse firmware version: %s", self.sw_version)
+            return False
+
     def setup(self) -> None:
         """Set up the scanner when needed."""
         self.scanner = bluetooth.async_get_scanner(self.hass)
@@ -660,8 +668,13 @@ class EnstoThermostatManager:
 
     async def cleanup(self) -> None:
         """Clean up the connection."""
-        if self.client and self.client.is_connected:
-            await self.client.disconnect()
+        try:
+            if self.client and self.client.is_connected:
+                await self.client.disconnect()
+        except Exception as e:
+            _LOGGER.debug("Error during cleanup disconnect: %s", e)
+        finally:
+            self.client = None
 
     async def unpair_device(self) -> bool:
         """Remove BLE bonding/pairing for this device.
@@ -1004,10 +1017,10 @@ class EnstoThermostatManager:
                 service_info = bluetooth.async_last_service_info(self.hass, addr)
                 fields = service_info.manufacturer_data[MANUFACTURER_ID].decode('ascii').split(';')
                 if len(fields) >= 2 and fields[1] == "1":
-                    _LOGGER.info(f"Device {discovery_info.name} address {discovery_info.address} is in pairing mode")
+                    _LOGGER.info("Device %s address %s is in pairing mode", discovery_info.name, discovery_info.address)
                     pairing_devices[addr] = (discovery_info, adv)
                 else:
-                    _LOGGER.debug(f"Device {discovery_info.name} address {discovery_info.address} is NOT in pairing mode")
+                    _LOGGER.debug("Device %s address %s is NOT in pairing mode", discovery_info.name, discovery_info.address)
 
             except Exception as e:
                 _LOGGER.error("Error parsing manufacturer data: %s", e)
@@ -1430,7 +1443,7 @@ class EnstoThermostatManager:
             return None
         
         except Exception as e:
-            _LOGGER.error(f"Failed to read device name: {e}")
+            _LOGGER.error("Failed to read device name: %s", e)
             return None
 
     async def write_split_characteristic(self, characteristic_uuid: str, data: bytes) -> bool:
@@ -1442,7 +1455,7 @@ class EnstoThermostatManager:
         try:
             # Get MTU size and calculate max chunk size
             mtu_size = self.client.mtu_size
-            _LOGGER.debug(f"Current MTU size: {mtu_size}")
+            _LOGGER.debug("Current MTU size: %s", mtu_size)
             mtu_size - 3  # Reserve 3 bytes for ATT header
             
             # Calculate chunk size to ensure at least 2 packets
@@ -1570,22 +1583,22 @@ class EnstoThermostatManager:
 
             # Validate input values
             if not (0 <= year <= 9999):
-                _LOGGER.error(f"Invalid UTC year: {year}")
+                _LOGGER.error("Invalid UTC year: %s", year)
                 return False
             if not (1 <= month <= 12):
-                _LOGGER.error(f"Invalid UTC month: {month}")
+                _LOGGER.error("Invalid UTC month: %s", month)
                 return False
             if not (1 <= day <= 31):
-                _LOGGER.error(f"Invalid UTC day: {day}")
+                _LOGGER.error("Invalid UTC day: %s", day)
                 return False
             if not (0 <= hour <= 23):
-                _LOGGER.error(f"Invalid UTC hour: {hour}")
+                _LOGGER.error("Invalid UTC hour: %s", hour)
                 return False
             if not (0 <= minute <= 59):
-                _LOGGER.error(f"Invalid UTC minute: {minute}")
+                _LOGGER.error("Invalid UTC minute: %s", minute)
                 return False
             if not (0 <= second <= 59):
-                _LOGGER.error(f"Invalid UTC second: {second}")
+                _LOGGER.error("Invalid UTC second: %s", second)
                 return False
 
             _LOGGER.debug(
@@ -2093,7 +2106,7 @@ class EnstoThermostatManager:
                 return False
             
             if not (0 <= price <= 655.35):
-                _LOGGER.error(f"Price must be between 0 and 655.35: {price}")
+                _LOGGER.error("Price must be between 0 and 655.35: %s", price)
                 return False
 
             # Prepare data packet
@@ -2711,4 +2724,169 @@ class EnstoThermostatManager:
             return False
         except Exception as e:
             _LOGGER.error("Failed to write calendar day: %s", e)
+            return False
+
+    async def read_force_control(self) -> Optional[dict]:
+        """Read force control / external control configuration from device.
+
+        Returns:
+            dict with keys:
+                enabled (bool): External control enabled/disabled
+                mode (int): External control mode number
+                mode_name (str): Human-readable mode name
+                temperature (float): Absolute temperature for mode 5 (5-35°C)
+                temperature_offset (float): Temperature offset for mode 6 (-20 to +20°C)
+                data_length (int): Length of data received from device
+            None if read fails
+
+        Note:
+            Mode values:
+            - 1 = OFF (disabled)
+            - 5 = Temperature (absolute target, uses byte[8-9])
+            - 6 = Temperature change (offset from normal, uses byte[12-13])
+        """
+        try:
+            await self.ensure_connection()
+
+            if not self.client or not self.client.is_connected:
+                _LOGGER.error("Device not connected.")
+                return None
+
+            data = await self.client.read_gatt_char(FORCE_CONTROL_UUID)
+            device_name = self.device_name or "Unknown Device"
+
+            if len(data) >= 19:
+                # Extended 19-byte format
+                mode = data[17]
+
+                # Mode 5 "Temperature": absolute temperature in byte[8-9]
+                temp_raw = int.from_bytes(data[8:10], byteorder='little')
+                temperature = temp_raw / 10.0
+
+                # Mode 6 "Temperature change": offset in byte[12-13] (signed)
+                offset_raw = int.from_bytes(data[12:14], byteorder='little', signed=True)
+                temperature_offset = offset_raw / 10.0
+
+                mode_names = EXTERNAL_CONTROL_MODES
+
+                _LOGGER.debug(
+                    "Read Force Control %s for %s: mode=%s, temp=%.1f°C, offset=%+.1f°C",
+                    device_name, self.mac_address,
+                    mode_names.get(mode, "Unknown"),
+                    temperature, temperature_offset
+                )
+
+                return {
+                    'enabled': mode in (5, 6),
+                    'mode': mode,
+                    'mode_name': EXTERNAL_CONTROL_MODES.get(mode, "Unknown"),
+                    'temperature': temperature,
+                    'temperature_offset': temperature_offset,
+                    'data_length': len(data)
+                }
+
+            elif len(data) == 1:
+                # Original 1-byte format (potentiometer value only 0-100%)
+                _LOGGER.debug(
+                    "Read Force Control %s for %s: legacy 1-byte format, value=%d%%",
+                    device_name, self.mac_address, data[0]
+                )
+
+                return {
+                    'enabled': False,
+                    'mode': 1,
+                    'mode_name': "Off",
+                    'temperature': 20.0,
+                    'temperature_offset': 0.0,
+                    'data_length': len(data)
+                }
+
+            _LOGGER.error(
+                "Read Force Control %s for %s: unexpected data length %d",
+                device_name, self.mac_address, len(data)
+            )
+            return None
+
+        except BleakError as e:
+            _LOGGER.error("BLE error reading force control: %s", e)
+            self.client = None
+            return None
+
+        except Exception as e:
+            _LOGGER.error("Failed to read force control: %s", e)
+            return None
+
+    async def write_force_control(self, mode: int, temperature: float, temperature_offset: float) -> bool:
+        """Write force control / external control configuration to device.
+
+        Args:
+            enabled: Enable/disable external control
+            mode: External control mode (5=Temperature, 6=Temperature change)
+            temperature: Absolute temperature for mode 5 (5.0 to 50.0°C)
+            temperature_offset: Temperature offset for mode 6 (-20.0 to +20.0°C)
+
+        Returns:
+            True if successful, False otherwise
+        """
+        try:
+            await self.ensure_connection()
+
+            if not self.client or not self.client.is_connected:
+                _LOGGER.error("Device not connected.")
+                return False
+
+            device_name = self.device_name or "Unknown Device"
+
+            # Read current values to preserve unchanged settings
+            current = await self.client.read_gatt_char(FORCE_CONTROL_UUID)
+            if not current:
+                _LOGGER.error(
+                    "Write Force Control %s for %s: could not read current settings",
+                    device_name, self.mac_address
+                )
+                return False
+
+            # Check for legacy 1-byte format (old firmware)
+            if len(current) < 19:
+                _LOGGER.debug(
+                    "Write Force Control %s for %s: device uses legacy 1-byte format, external control not supported",
+                    device_name, self.mac_address
+                )
+                return False
+
+            # Start with current data
+            data = bytearray(current)
+
+            # Update mode 5 temperature (byte[8-9])
+            temp_value = int(max(5.0, min(35.0, temperature)) * 10)
+            data[8:10] = temp_value.to_bytes(2, byteorder='little')
+
+            # Update mode 6 offset (byte[12-13], signed)
+            offset_value = int(max(-20.0, min(20.0, temperature_offset)) * 10)
+            data[12:14] = offset_value.to_bytes(2, byteorder='little', signed=True)
+
+            # Set mode
+            if mode in EXTERNAL_CONTROL_MODES:
+                data[17] = mode
+
+            await self.client.write_gatt_char(FORCE_CONTROL_UUID, data, response=True)
+
+            mode_names = {2: "Off", 5: "Temperature", 6: "Temperature change"}
+
+            _LOGGER.debug(
+                "Wrote Force Control %s for %s: mode=%s, temp=%.1f°C, offset=%+.1f°C",
+                device_name, self.mac_address,
+                mode_names.get(data[17], "Unknown"),
+                temperature, temperature_offset
+            )
+
+            return True
+
+        except BleakError as e:
+            _LOGGER.error("BLE error writing force control: %s", e)
+            self.client = None
+            return False
+
+        except Exception as e:
+            _LOGGER.error("Failed to write force control: %s", e)
             return False

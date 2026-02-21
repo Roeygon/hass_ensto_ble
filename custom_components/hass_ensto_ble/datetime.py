@@ -9,23 +9,23 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers import device_registry as dr
-from homeassistant.config_entries import ConfigEntry
 from asyncio import sleep
 
-from .const import DOMAIN, SIGNAL_DATETIME_UPDATE
 from .base_entity import EnstoBaseEntity
 from .ensto_thermostat_manager import _BLEDiagLogger
+
+from . import EnstoConfigEntry
 
 # Use custom logger that redirects errors/warnings to diagnostic file
 _LOGGER = _BLEDiagLogger(__name__)
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    hass: HomeAssistant, # Home Assistant instance
+    entry: EnstoConfigEntry, # Config entry containing device info like MAC address
+    async_add_entities: AddEntitiesCallback, # Callback to register new entities
 ) -> None:
     """Set up Ensto datetime entities from a config entry."""
-    manager = hass.data[DOMAIN][entry.entry_id]
+    manager = entry.runtime_data
     
     # Create and add vacation start/end datetime entities
     async_add_entities([
@@ -63,7 +63,7 @@ class EnstoVacationDateTimeEntity(EnstoBaseEntity, DateTimeEntity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                SIGNAL_DATETIME_UPDATE.format(self._manager.mac_address),
+                f"ensto_datetime_update_{self._manager.mac_address}",
                 self._async_handle_update
             )
         )
@@ -147,14 +147,14 @@ class EnstoVacationDateTimeEntity(EnstoBaseEntity, DateTimeEntity):
                    self._attr_native_value = original_value
            else:
                # If write fails, revert to original value
-               _LOGGER.error(f"Failed to update vacation {self._date_type} time")
+               _LOGGER.error("Failed to update vacation %s time", self._date_type)
                self._attr_native_value = original_value
 
            # Force UI update
            self.async_write_ha_state()
                
        except Exception as e:
-           _LOGGER.error(f"Error updating vacation time: {e}")
+           _LOGGER.error("Error updating vacation time: %s", e)
            # In case of error, try to update with actual value from device
            await self.async_update()
            self.async_write_ha_state()
@@ -173,4 +173,4 @@ class EnstoVacationDateTimeEntity(EnstoBaseEntity, DateTimeEntity):
                     self._attr_native_value = current['time_to']
                 
         except Exception as e:
-            _LOGGER.error(f"Error updating vacation {self._date_type} time: {e}")
+            _LOGGER.error("Error updating vacation %s time: %s", self._date_type, e)

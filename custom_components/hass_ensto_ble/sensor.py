@@ -19,14 +19,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers import device_registry as dr
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.util import dt as dt_util
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers import entity_registry
 
-from .const import DOMAIN, SIGNAL_ENSTO_UPDATE, SIGNAL_DATETIME_UPDATE, REAL_TIME_INDICATION_UUID, SCAN_INTERVAL
+from .const import REAL_TIME_INDICATION_UUID, SCAN_INTERVAL
 from .base_entity import EnstoBaseEntity
 from .ensto_thermostat_manager import _BLEDiagLogger
+
+from . import EnstoConfigEntry
 
 # Use custom logger that redirects errors/warnings to diagnostic file
 _LOGGER = _BLEDiagLogger(__name__)
@@ -55,7 +56,7 @@ class EnstoBaseSensor(EnstoBaseEntity, SensorEntity):
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
-                SIGNAL_ENSTO_UPDATE.format(self._manager.mac_address),
+                f"ensto_update_{self._manager.mac_address}",
                 _update_immediately
             )
         )
@@ -81,12 +82,12 @@ class EnstoBaseSensor(EnstoBaseEntity, SensorEntity):
             _LOGGER.error("Error updating sensor: %s", e)
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    hass: HomeAssistant, # Home Assistant instance
+    entry: EnstoConfigEntry, # Config entry containing device info like MAC address
+    async_add_entities: AddEntitiesCallback, # Config entry containing device info like MAC address
 ) -> None:
     """Set up sensors from a config entry."""
-    manager = hass.data[DOMAIN][entry.entry_id]
+    manager = entry.runtime_data
     
     # Check floor sensor availability
     data = await manager.read_split_characteristic(REAL_TIME_INDICATION_UUID)
@@ -250,16 +251,16 @@ class EnstoDateTimeSensor(EnstoBaseSensor):
             self.async_on_remove(
                 async_dispatcher_connect(
                     self.hass,
-                    SIGNAL_ENSTO_UPDATE.format(self._manager.mac_address),
+                    f"ensto_update_{self._manager.mac_address}",
                     _update_immediately
                 )
             )
-            
+
             # Subscribe to datetime specific updates
             self.async_on_remove(
                 async_dispatcher_connect(
                     self.hass,
-                    SIGNAL_DATETIME_UPDATE.format(self._manager.mac_address),
+                    f"ensto_datetime_update_{self._manager.mac_address}",
                     _update_immediately
                 )
             )

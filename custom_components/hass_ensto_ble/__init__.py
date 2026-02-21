@@ -9,20 +9,23 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 
 from .const import (
     DOMAIN,
-    SIGNAL_DATETIME_UPDATE,
-    CURRENCY_MAP,
 )
 
 from .config_flow import CONF_CURRENCY, DEFAULT_CURRENCY
 from .ensto_thermostat_manager import EnstoThermostatManager, _BLEDiagLogger
+from .storage_manager import EnstoStorageManager
 
 # Use custom logger that redirects errors/warnings to diagnostic file
 _LOGGER = _BLEDiagLogger(__name__)
+
+# Type alias for config entry with runtime data
+type EnstoConfigEntry = ConfigEntry[EnstoThermostatManager]
 
 # List of supported platforms for this integration
 PLATFORMS = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT, Platform.NUMBER, Platform.DATETIME]
@@ -37,7 +40,7 @@ SERVICE_UNPAIR_DEVICE = "unpair_device"
 
 GET_DAY_SCHEMA = vol.Schema({
     vol.Required("day"): vol.Range(min=1, max=7)
-})
+}, extra=vol.ALLOW_EXTRA)
 
 SET_DAY_SCHEMA = vol.Schema({
     vol.Required("day"): vol.Range(min=1, max=7),
@@ -52,10 +55,18 @@ SET_DAY_SCHEMA = vol.Schema({
             vol.Required("enabled"): bool
         })
     ])
-})
+}, extra=vol.ALLOW_EXTRA)
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> bool:
     """Set up Ensto BLE from a config entry."""
+
+    # Migrate old entries without unique_id
+    if entry.unique_id is None:
+        hass.config_entries.async_update_entry(
+            entry, unique_id=entry.data["mac_address"]
+        )
+        _LOGGER.debug("Migrated config entry %s to have unique_id", entry.data["mac_address"])
+
     try:
         # Initialize the thermostat manager
         manager = EnstoThermostatManager(hass, entry.data["mac_address"])
@@ -64,9 +75,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         manager.setup()
         await manager.ensure_connection()
         
-        # Store the manager instance
-        hass.data.setdefault(DOMAIN, {})
-        hass.data[DOMAIN][entry.entry_id] = manager
+        # Store the manager instance in runtime_data
+        entry.runtime_data = manager
 
         # Read device information
         manager.sw_version = await manager.read_software_revision()
@@ -119,7 +129,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 config_entry_id = entity_entry.config_entry_id
                 
                 # Get the correct thermostat manager instance for this device
-                manager = hass.data[DOMAIN][config_entry_id]
+                config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                manager = config_entry.runtime_data
                 
                 # Read current DST settings from the device
                 current_dst_settings = await manager.read_daylight_saving()
@@ -160,90 +171,92 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         timezone_offset=tz_offset
                     )
                     
-                    _LOGGER.debug("Action [Set Device Time] for [%s]: successfully set time with DST=%s, offset=%d min", 
+                    _LOGGER.debug("Action [Set Device Time] for [%s]: successfully set time with DST=%s, offset=%d min",
                                 manager.mac_address, dst_enabled, tz_offset)
-                                        
+
                     # Notify only datetime sensor to update
-                    async_dispatcher_send(hass, SIGNAL_DATETIME_UPDATE.format(manager.mac_address))
+                    async_dispatcher_send(hass, f"ensto_datetime_update_{manager.mac_address}")
                 else:
                     _LOGGER.error("Action [Set Device Time] for [%s]: failed to set time", manager.mac_address)
 
         async def get_calendar_day(call: ServiceCall) -> None:
                     """Get calendar day programs service."""
-                    # Extract the target entity from service call data
-                    target_entity = call.data.get("entity_id")
-                        
-                    if not target_entity:
-                        _LOGGER.error("No target entity specified")
+                    # Get device_id from target
+                    device_ids = call.data.get("target", [])
+                    if not device_ids:
+                        _LOGGER.error("Action [Get Calendar Day]: no target device specified")
                         return
 
-                    # We only process first entity if multiple are provided
-                    if isinstance(target_entity, list):
-                        entity_id = target_entity[0]
-                    else:
-                        entity_id = target_entity
+                    if not isinstance(device_ids, list):
+                        device_ids = [device_ids]
 
-                    # Get the entity registry entry for the target
-                    entity_registry = er.async_get(hass)
-                    entity_entry = entity_registry.async_get(entity_id)
-                    
-                    # Get config entry id from entity entry
-                    config_entry_id = entity_entry.config_entry_id
-                    
-                    # Get the correct thermostat manager instance for this device
-                    manager = hass.data[DOMAIN][config_entry_id]
-                    
-                    # Read calendar day
                     day = call.data["day"]
-                    result = await manager.read_calendar_day(day)
-                    
-                    if result:
-                        enabled_programs = [p for p in result['programs'] if p['enabled']]
-                        programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
-                        _LOGGER.debug("Updated %s Calendar Day %d for %s: %d programs loaded [%s]",
-                                      manager.device_name or "Unknown Device", day, manager.mac_address,
-                                      len(enabled_programs), programs_str)
-                    else:
-                        _LOGGER.error("Action [Get Calendar Day %d] for [%s]: failed to read", day, manager.mac_address)
+                    device_registry = dr.async_get(hass)
+
+                    for device_id in device_ids:
+                        # Find config entry for this device
+                        device_entry = device_registry.async_get(device_id)
+
+                        if not device_entry:
+                            _LOGGER.error("Action [Get Calendar Day %d]: device not found %s", day, device_id)
+                            continue
+
+                        # Get config entry from device
+                        config_entry_id = next(iter(device_entry.config_entries))
+                        config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                        manager = config_entry.runtime_data
+
+                        # Read calendar day
+                        result = await manager.read_calendar_day(day)
+
+                        if result:
+                            enabled_programs = [p for p in result['programs'] if p['enabled']]
+                            programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
+                            _LOGGER.info("Action [Get Calendar Day %d] for [%s] (%s): %d programs [%s]",
+                                    day, manager.device_name or "Unknown", manager.mac_address, len(enabled_programs), programs_str)
+                        else:
+                            _LOGGER.error("Action [Get Calendar Day %d] for [%s] (%s): failed to read", 
+                                    day, manager.device_name or "Unknown", manager.mac_address)
 
         async def set_calendar_day(call: ServiceCall) -> None:
-            """Set calendar day programs service."""
-            # Extract the target entity from service call data
-            target_entity = call.data.get("entity_id")
-                
-            if not target_entity:
-                _LOGGER.error("No target entity specified")
-                return
+                    """Set calendar day programs service."""
+                    # Get device_id from target
+                    device_ids = call.data.get("target", [])
+                    if not device_ids:
+                        _LOGGER.error("Action [Set Calendar Day]: no target device specified")
+                        return
 
-            # We only process first entity if multiple are provided
-            if isinstance(target_entity, list):
-                entity_id = target_entity[0]
-            else:
-                entity_id = target_entity
+                    if not isinstance(device_ids, list):
+                        device_ids = [device_ids]
 
-            # Get the entity registry entry for the target
-            entity_registry = er.async_get(hass)
-            entity_entry = entity_registry.async_get(entity_id)
-            
-            # Get config entry id from entity entry
-            config_entry_id = entity_entry.config_entry_id
-            
-            # Get the correct thermostat manager instance for this device
-            manager = hass.data[DOMAIN][config_entry_id]
-            
-            # Write calendar day
-            day = call.data["day"]
-            programs = call.data["programs"]
-            success = await manager.write_calendar_day(day, programs)
-            
-            if success:
-                enabled_programs = [p for p in programs if p['enabled']]
-                programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
-                _LOGGER.debug("Updated %s Calendar Day %d for %s: %d programs saved [%s]",
-                              manager.device_name or "Unknown Device", day, manager.mac_address,
-                              len(enabled_programs), programs_str)
-            else:
-                _LOGGER.error("Action [Set Calendar Day %d] for [%s]: failed to write", day, manager.mac_address)
+                    day = call.data["day"]
+                    programs = call.data["programs"]
+                    device_registry = dr.async_get(hass)
+
+                    for device_id in device_ids:
+                        # Find config entry for this device
+                        device_entry = device_registry.async_get(device_id)
+
+                        if not device_entry:
+                            _LOGGER.error("Action [Set Calendar Day %d]: device not found %s", day, device_id)
+                            continue
+
+                        # Get config entry from device
+                        config_entry_id = next(iter(device_entry.config_entries))
+                        config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                        manager = config_entry.runtime_data
+
+                        # Write calendar day
+                        success = await manager.write_calendar_day(day, programs)
+
+                        if success:
+                            enabled_programs = [p for p in programs if p['enabled']]
+                            programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
+                            _LOGGER.info("Action [Set Calendar Day %d] for [%s] (%s): %d programs saved [%s]",
+                                    day, manager.device_name or "Unknown", manager.mac_address, len(enabled_programs), programs_str)
+                        else:
+                            _LOGGER.error("Action [Set Calendar Day %d] for [%s] (%s): failed to write", 
+                                    day, manager.device_name or "Unknown", manager.mac_address)
 
         async def diagnose_ble(call: ServiceCall) -> None:
             """Run BLE environment diagnostics to compare Ensto vs other devices."""
@@ -253,8 +266,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # Get any manager instance (they all have access to the same BLE data)
             manager = None
             all_managers = []
-            for entry_id in hass.data[DOMAIN]:
-                mgr = hass.data[DOMAIN][entry_id]
+            for config_entry in hass.config_entries.async_entries(DOMAIN):
+                mgr = config_entry.runtime_data
                 all_managers.append(mgr)
                 if manager is None:
                     manager = mgr
@@ -376,8 +389,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not target_entity:
                 # If no target, reconnect all heaters
                 _LOGGER.info("Force reconnect requested for all heaters")
-                for entry_id in hass.data[DOMAIN]:
-                    manager = hass.data[DOMAIN][entry_id]
+                for config_entry in hass.config_entries.async_entries(DOMAIN):
+                    manager = config_entry.runtime_data
                     try:
                         # Clear cooldown to allow immediate reconnect
                         manager._last_reconnect_attempt = None
@@ -415,10 +428,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     continue
 
                 config_entry_id = entity_entry.config_entry_id
-                if config_entry_id not in hass.data[DOMAIN]:
+                config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                if not config_entry or not hasattr(config_entry, 'runtime_data'):
                     continue
 
-                manager = hass.data[DOMAIN][config_entry_id]
+                manager = config_entry.runtime_data
                 try:
                     # Clear cooldown
                     manager._last_reconnect_attempt = None
@@ -448,8 +462,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not target_entity:
                 # If no target, unpair all heaters
                 _LOGGER.info("Unpair requested for all heaters")
-                for entry_id in hass.data[DOMAIN]:
-                    manager = hass.data[DOMAIN][entry_id]
+                for config_entry in hass.config_entries.async_entries(DOMAIN):
+                    manager = config_entry.runtime_data
                     try:
                         success = await manager.unpair_device()
                         if success:
@@ -478,10 +492,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     continue
 
                 config_entry_id = entity_entry.config_entry_id
-                if config_entry_id not in hass.data[DOMAIN]:
+                config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                if not config_entry or not hasattr(config_entry, 'runtime_data'):
                     continue
 
-                manager = hass.data[DOMAIN][config_entry_id]
+                manager = config_entry.runtime_data
                 try:
                     success = await manager.unpair_device()
                     if success:
@@ -508,6 +523,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 DOMAIN,
                 SERVICE_GET_CALENDAR_DAY,
                 get_calendar_day,
+                schema=GET_DAY_SCHEMA,
             )
 
         if not hass.services.has_service(DOMAIN, SERVICE_SET_CALENDAR_DAY):
@@ -515,6 +531,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 DOMAIN,
                 SERVICE_SET_CALENDAR_DAY,
                 set_calendar_day,
+                schema=SET_DAY_SCHEMA,
             )
 
         if not hass.services.has_service(DOMAIN, SERVICE_DIAGNOSE_BLE):
@@ -547,20 +564,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.error("Error setting up Ensto BLE: %s", str(ex))
         raise ConfigEntryNotReady from ex
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     
     if unload_ok:
-        manager = hass.data[DOMAIN].pop(entry.entry_id)
-        # Remove the device data from storage file
-        # DISABLED: This was causing factory_reset_id to be deleted on every restart/reload
-        # Only remove storage data when actually deleting the integration entry
-        # await manager.storage_manager.async_remove_device_data(manager.mac_address)
+        manager = entry.runtime_data
         await manager.cleanup()
     
     # Only remove services if this is the last config entry for the domain
-    if not hass.data[DOMAIN]:
+    remaining_entries = [
+        e for e in hass.config_entries.async_entries(DOMAIN) 
+        if e.entry_id != entry.entry_id
+    ]
+    if not remaining_entries:
         hass.services.async_remove(DOMAIN, SERVICE_SET_TIME)
         hass.services.async_remove(DOMAIN, SERVICE_GET_CALENDAR_DAY)
         hass.services.async_remove(DOMAIN, SERVICE_SET_CALENDAR_DAY)
@@ -568,3 +585,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.services.async_remove(DOMAIN, SERVICE_FORCE_RECONNECT)
 
     return unload_ok
+
+async def async_remove_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> None:
+    """Remove a config entry.
+    
+    Called when user deletes the integration completely, not on disable.
+    Removes stored factory reset ID for the device.
+    """
+    storage_manager = EnstoStorageManager(hass)
+    await storage_manager.async_remove_device_data(entry.data["mac_address"])

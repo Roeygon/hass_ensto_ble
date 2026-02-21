@@ -9,12 +9,6 @@ DOMAIN = "hass_ensto_ble"
 # Most thermostat values don't change rapidly - 2 minute updates are sufficient
 SCAN_INTERVAL = timedelta(seconds=120)
 
-# Signal identifier format for device updates
-# Used with async_dispatcher_send to notify entities of state changes
-SIGNAL_ENSTO_UPDATE = "ensto_update_{}"  # Format with device ID or MAC
-
-SIGNAL_DATETIME_UPDATE = "ensto_datetime_update_{}"
-
 # Device specific constants
 MANUFACTURER_ID = 0x2806  # Ensto manufacturer ID (big endian)
 
@@ -41,6 +35,13 @@ ACTIVE_MODES = {
     1: "Manual",
     2: "Calendar",
     3: "Vacation"
+}
+
+# External Control modes for Force Control characteristic
+EXTERNAL_CONTROL_MODES = {
+    2: "Off",
+    5: "Temperature",
+    6: "Temperature change"
 }
 
 # Heating modes for different device models
@@ -540,4 +541,18 @@ This brings new mode into heating mode parameters. When this mode is set, then n
 MCU physical potentiometer is ignored in this mode. Target %-value change is immediate.
 
 BYTE[0]: potentiometer setpoint 0-100%, uint8
+
+NOTE: Newer firmwares (1.14+) support extended functionality (19 bytes total)
+
+- BYTE[0-1]: uint16_t, unknown
+- BYTE[2-3]: uint16_t, unknown
+- BYTE[4-5]: uint16_t, unknown
+- BYTE[6-7]: uint16_t, unknown
+- BYTE[8-9]: uint16_t, target temperature, range 50-350, scaled to 5.0-35.0
+- BYTE[10-11]: uint16_t, unknown
+- BYTE[12-13]: int16_t, temperature offset, range -200-200, scaled to -20.0-20.0
+- BYTE[14-15]: uint16_t, unknown
+- BYTE[16]: uint8_t, unknown
+- BYTE[17]: uint8_t, mode (2=Off, 5=Temperature, 6=Temperature change)
+- BYTE[18]: uint8_t, unknown
 """

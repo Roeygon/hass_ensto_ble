@@ -10,23 +10,24 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers import device_registry as dr
-from homeassistant.config_entries import ConfigEntry
 
 from .base_entity import EnstoBaseEntity
-from .const import DOMAIN, SCAN_INTERVAL, CURRENCY_SYMBOLS
+from .const import SCAN_INTERVAL, CURRENCY_SYMBOLS
 from .config_flow import CONF_CURRENCY, DEFAULT_CURRENCY
 from .ensto_thermostat_manager import _BLEDiagLogger
+
+from . import EnstoConfigEntry
 
 # Use custom logger that redirects errors/warnings to diagnostic file
 _LOGGER = _BLEDiagLogger(__name__)
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback,
+    hass: HomeAssistant, # Home Assistant instance
+    entry: EnstoConfigEntry, # Config entry containing device info like MAC address
+    async_add_entities: AddEntitiesCallback, # Callback to register new entities
 ) -> None:
-    """Set up numbers from config entry."""
-    manager = hass.data[DOMAIN][entry.entry_id]
+    """Set up numbers from a config entry."""
+    manager = entry.runtime_data
     
     # Get currency from config entry
     currency = entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY)
@@ -49,6 +50,13 @@ async def async_setup_entry(
             EnstoFloorLimitNumber(manager, "low"),
             EnstoFloorLimitNumber(manager, "high"),
             EnstoFloorAreaNumber(manager),
+        ])
+
+    # Add external control numbers only for firmware 1.14+
+    if manager.supports_external_control():
+        entities.extend([
+            EnstoExternalControlTemperatureNumber(manager),
+            EnstoExternalControlOffsetNumber(manager),
         ])
 
     async_add_entities(entities, True)
@@ -559,3 +567,116 @@ class EnstoVacationPowerOffsetNumber(EnstoBaseEntity, NumberEntity):
                 self._attr_native_value = result['offset_percentage']
         except Exception as e:
             _LOGGER.error("Error updating vacation power offset: %s", e)
+
+class EnstoExternalControlTemperatureNumber(EnstoBaseEntity, NumberEntity):
+    """Number entity for external control absolute temperature (mode 5).
+
+    Sets the target temperature when external control mode is "Temperature".
+    """
+
+    _attr_scan_interval = SCAN_INTERVAL
+    _attr_has_entity_name = True
+
+    def __init__(self, manager):
+        """Initialize the entity."""
+        super().__init__(manager)
+        self._attr_name = "External control temperature"
+        self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_external_control_temperature"
+        self._attr_native_min_value = 5.0
+        self._attr_native_max_value = 35.0
+        self._attr_native_step = 0.1
+        self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+        self._attr_device_class = NumberDeviceClass.TEMPERATURE
+        self._attr_mode = "box"
+        self._attr_native_value = None
+        self._attr_icon = "mdi:thermometer"
+        self._current_mode = None
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available.
+        
+        Entity is only available when external control mode is Temperature (mode 5).
+        """
+        return self._current_mode == 5
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Update the external control temperature."""
+        try:
+            settings = await self._manager.read_force_control()
+            if settings:
+                await self._manager.write_force_control(
+                    mode=settings['mode'],
+                    temperature=value,
+                    temperature_offset=settings['temperature_offset']
+                )
+
+                self._attr_native_value = value
+        except Exception as e:
+            _LOGGER.error("Failed to set external control temperature: %s", e)
+
+    async def async_update(self) -> None:
+        """Fetch new state data for the number."""
+        try:
+            settings = await self._manager.read_force_control()
+            if settings:
+                self._current_mode = settings.get('mode', 2)
+                self._attr_native_value = settings.get('temperature', 20.0)
+        except Exception as e:
+            _LOGGER.error("Error updating external control temperature: %s", e)
+
+class EnstoExternalControlOffsetNumber(EnstoBaseEntity, NumberEntity):
+    """Number entity for external control temperature offset (mode 6).
+
+    Sets the temperature offset when external control mode is "Temperature change".
+    """
+
+    _attr_scan_interval = SCAN_INTERVAL
+    _attr_has_entity_name = True
+
+    def __init__(self, manager):
+        """Initialize the entity."""
+        super().__init__(manager)
+        self._attr_name = "External control offset"
+        self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_external_control_offset"
+        self._attr_native_min_value = -20.0
+        self._attr_native_max_value = 20.0
+        self._attr_native_step = 0.1
+        self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+        self._attr_device_class = NumberDeviceClass.TEMPERATURE
+        self._attr_mode = "box"
+        self._attr_native_value = None
+        self._attr_icon = "mdi:thermometer-plus"
+        self._current_mode = None
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available.
+        
+        Entity is only available when external control mode is Temperature change (mode 6).
+        """
+        return self._current_mode == 6
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Update the external control temperature offset."""
+        try:
+            settings = await self._manager.read_force_control()
+            if settings:
+                await self._manager.write_force_control(
+                    mode=settings['mode'],
+                    temperature=settings['temperature'],
+                    temperature_offset=value
+                )
+                self._attr_native_value = value
+        except Exception as e:
+            _LOGGER.error("Failed to set external control offset: %s", e)
+
+    async def async_update(self) -> None:
+        """Fetch new state data for the number."""
+        try:
+            settings = await self._manager.read_force_control()
+            if settings:
+                self._current_mode = settings.get('mode', 2)
+                self._attr_native_value = settings.get('temperature_offset', 0.0)
+        except Exception as e:
+            _LOGGER.error("Error updating external control offset: %s", e)

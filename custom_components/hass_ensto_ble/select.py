@@ -6,14 +6,16 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers import device_registry as dr
-from homeassistant.config_entries import ConfigEntry
 
 from .base_entity import EnstoBaseEntity
 from .const import (
-    DOMAIN, SCAN_INTERVAL, FLOOR_SENSOR_TYPE_UUID,
-    FLOOR_SENSOR_CONFIG, MODE_MAP, SUPPORTED_MODES_ECO16, SUPPORTED_MODES_ELTE6
+    SCAN_INTERVAL, FLOOR_SENSOR_TYPE_UUID,
+    FLOOR_SENSOR_CONFIG, MODE_MAP, SUPPORTED_MODES_ECO16, SUPPORTED_MODES_ELTE6,
+    EXTERNAL_CONTROL_MODES,
 )
 from .ensto_thermostat_manager import _BLEDiagLogger
+
+from . import EnstoConfigEntry
 
 # Use custom logger that redirects errors/warnings to diagnostic file
 _LOGGER = _BLEDiagLogger(__name__)
@@ -22,12 +24,12 @@ _LOGGER = _BLEDiagLogger(__name__)
 FLOOR_SENSOR_TYPES = {v['sensor_type']: k for k, v in FLOOR_SENSOR_CONFIG.items()}
 
 async def async_setup_entry(
-    hass: HomeAssistant,
-    entry: ConfigEntry,
-    async_add_entities: AddEntitiesCallback
+    hass: HomeAssistant, # Home Assistant instance
+    entry: EnstoConfigEntry, # Config entry containing device info like MAC address
+    async_add_entities: AddEntitiesCallback # Callback to register new entities
 ) -> None:
     """Set up selects from a config entry."""
-    manager = hass.data[DOMAIN][entry.entry_id]
+    manager = entry.runtime_data
     
     # Always add heating mode select
     selects = [EnstoHeatingModeSelect(manager)]
@@ -36,6 +38,10 @@ async def async_setup_entry(
     model = manager.model_number if manager.model_number else ""
     if "ECO16" in model:
         selects.append(EnstoFloorSensorSelect(manager))
+    
+    # Add external control mode select only for firmware 1.14+
+    if manager.supports_external_control():
+        selects.append(EnstoExternalControlModeSelect(manager))
     
     async_add_entities(selects, True)
 
@@ -191,3 +197,66 @@ class EnstoFloorSensorSelect(EnstoBaseEntity, SelectEntity):
                 
         except Exception as e:
             _LOGGER.error("Error updating floor sensor type: %s", e)
+
+class EnstoExternalControlModeSelect(EnstoBaseEntity, SelectEntity):
+    """Select entity for external control mode.
+
+    Allows selecting between:
+    - Off: External control disabled (mode 2)
+    - Temperature: Set absolute target temperature (mode 5)
+    - Temperature change: Set offset from normal target (mode 6)
+    """
+
+    _attr_scan_interval = SCAN_INTERVAL
+    _attr_has_entity_name = True
+
+    def __init__(self, manager):
+        """Initialize the select."""
+        super().__init__(manager)
+        self._attr_name = "External control mode"
+        self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_external_control_mode"
+        self._attr_icon = "mdi:thermostat"
+        self._attr_options = list(EXTERNAL_CONTROL_MODES.values())
+        self._attr_current_option = None
+
+    @property
+    def current_option(self) -> Optional[str]:
+        """Return current mode."""
+        return self._attr_current_option
+
+    @property
+    def available(self) -> bool:
+        """Return if entity is available.
+        
+        Entity is always available when firmware supports external control.
+        Mode selector must be accessible to switch between Off/Temperature/Temperature change.
+        """
+        return True
+
+    async def async_select_option(self, option: str) -> None:
+        """Change external control mode."""
+        try:
+            current = await self._manager.read_force_control()
+            if current:
+                # Find mode number by name
+                mode = next(
+                    num for num, name in EXTERNAL_CONTROL_MODES.items() 
+                    if name == option
+                )
+                await self._manager.write_force_control(
+                    mode=mode,
+                    temperature=current['temperature'],
+                    temperature_offset=current['temperature_offset']
+                )
+                self._attr_current_option = option
+        except Exception as e:
+            _LOGGER.error("Failed to set external control mode: %s", e)
+
+    async def async_update(self) -> None:
+        """Update external control mode."""
+        try:
+            result = await self._manager.read_force_control()
+            if result:
+                self._attr_current_option = result.get('mode_name', 'Off')
+        except Exception as e:
+            _LOGGER.error("Error updating external control mode: %s", e)
