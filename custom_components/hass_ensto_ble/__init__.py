@@ -19,9 +19,10 @@ from .const import (
 )
 
 from .config_flow import CONF_CURRENCY, DEFAULT_CURRENCY
-from .ensto_thermostat_manager import EnstoThermostatManager
+from .ensto_thermostat_manager import EnstoThermostatManager, _BLEDiagLogger
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 # List of supported platforms for this integration
 PLATFORMS = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT, Platform.NUMBER, Platform.DATETIME]
@@ -30,6 +31,9 @@ PLATFORMS = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT, Platform.NUMBER,
 SERVICE_SET_TIME = "set_device_time"
 SERVICE_GET_CALENDAR_DAY = "get_calendar_day"
 SERVICE_SET_CALENDAR_DAY = "set_calendar_day"
+SERVICE_DIAGNOSE_BLE = "diagnose_ble"
+SERVICE_FORCE_RECONNECT = "force_reconnect"
+SERVICE_UNPAIR_DEVICE = "unpair_device"
 
 GET_DAY_SCHEMA = vol.Schema({
     vol.Required("day"): vol.Range(min=1, max=7)
@@ -241,6 +245,256 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             else:
                 _LOGGER.error("Action [Set Calendar Day %d] for [%s]: failed to write", day, manager.mac_address)
 
+        async def diagnose_ble(call: ServiceCall) -> None:
+            """Run BLE environment diagnostics to compare Ensto vs other devices."""
+            import os
+            from datetime import datetime
+
+            # Get any manager instance (they all have access to the same BLE data)
+            manager = None
+            all_managers = []
+            for entry_id in hass.data[DOMAIN]:
+                mgr = hass.data[DOMAIN][entry_id]
+                all_managers.append(mgr)
+                if manager is None:
+                    manager = mgr
+
+            if not manager:
+                _LOGGER.error("No Ensto devices configured")
+                return
+
+            # Run diagnostics
+            result = manager.diagnose_ble_environment()
+
+            # Build summary for log file
+            log_path = "/config/logs/ensto_ble_diagnostics.log"
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            log_lines = [
+                f"\n{'='*60}",
+                f"[{timestamp}] BLE DIAGNOSTIC SUMMARY",
+                f"{'='*60}",
+            ]
+
+            # Add connection stats from all managers
+            log_lines.append("\n--- HEATER CONNECTION STATUS ---")
+            for mgr in all_managers:
+                stats = mgr.get_disconnect_stats()
+                name = mgr.device_name or mgr.mac_address
+                log_lines.append(f"{name}:")
+                log_lines.append(f"  Connected: {stats['connected']}")
+                log_lines.append(f"  Current RSSI: {stats.get('last_rssi')} dBm")
+                log_lines.append(f"  Current Proxy: {stats.get('last_proxy')}")
+                log_lines.append(f"  Disconnects (1h/24h/total): {stats['disconnects_last_hour']}/{stats['disconnects_last_24h']}/{stats['total_disconnects']}")
+                if stats.get('avg_downtime_seconds'):
+                    log_lines.append(f"  Avg Downtime: {stats['avg_downtime_seconds']:.1f}s")
+                if stats.get('operations_causing_disconnects'):
+                    log_lines.append(f"  Problem Operations: {stats['operations_causing_disconnects']}")
+                if stats.get('available_proxies'):
+                    proxy_str = ", ".join([f"{p['proxy']}:{p['rssi']}dBm{'*' if p['selected'] else ''}" for p in stats['available_proxies']])
+                    log_lines.append(f"  Available Proxies: [{proxy_str}]")
+
+            # Add environment comparison
+            if 'error' not in result:
+                log_lines.append("\n--- BLE ENVIRONMENT COMPARISON ---")
+                log_lines.append(f"Active Proxies: {', '.join(result.get('proxies', ['None']))}")
+
+                log_lines.append("\nEnsto Devices:")
+                for dev in result.get('ensto_devices', []):
+                    log_lines.append(f"  {dev['name']} ({dev['address']}): {dev['rssi']} dBm via {dev['proxy']}")
+                if result.get('avg_ensto_rssi'):
+                    log_lines.append(f"  Average: {result['avg_ensto_rssi']} dBm")
+
+                log_lines.append("\nOther BLE Devices (top 5):")
+                for dev in result.get('other_devices', [])[:5]:
+                    log_lines.append(f"  {dev['name']}: {dev['rssi']} dBm via {dev['proxy']}")
+                if result.get('avg_other_rssi'):
+                    log_lines.append(f"  Average: {result['avg_other_rssi']} dBm")
+
+                if result.get('diagnosis'):
+                    log_lines.append("\nDiagnosis:")
+                    for diag in result['diagnosis']:
+                        log_lines.append(f"  - {diag}")
+
+            log_lines.append(f"\n{'='*60}\n")
+
+            # Write to log file
+            with open(log_path, "a") as f:
+                f.write("\n".join(log_lines))
+
+            # Create persistent notification with results
+            if 'error' in result:
+                message = f"**Error:** {result['error']}"
+            else:
+                message = "## BLE Environment Diagnostic Report\n\n"
+
+                # Proxies
+                message += f"**Active Proxies:** {', '.join(result.get('proxies', ['None']))}\n\n"
+
+                # Ensto devices
+                message += "### Ensto Thermostats\n"
+                for dev in result.get('ensto_devices', []):
+                    message += f"- **{dev['name']}** ({dev['address']}): {dev['rssi']} dBm via {dev['proxy']}\n"
+
+                if result.get('avg_ensto_rssi'):
+                    message += f"\n**Average Ensto RSSI:** {result['avg_ensto_rssi']} dBm\n"
+
+                # Other BLE devices (top 10 for comparison)
+                message += "\n### Other BLE Devices (Top 10 by signal)\n"
+                for dev in result.get('other_devices', [])[:10]:
+                    message += f"- **{dev['name']}** ({dev['address']}): {dev['rssi']} dBm via {dev['proxy']}\n"
+
+                if result.get('avg_other_rssi'):
+                    message += f"\n**Average Other RSSI:** {result['avg_other_rssi']} dBm\n"
+
+                # Diagnosis
+                if result.get('diagnosis'):
+                    message += "\n### Diagnosis\n"
+                    for diag in result['diagnosis']:
+                        message += f"- {diag}\n"
+
+                message += f"\n\n*Full log: {log_path}*"
+
+            await hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": "BLE Diagnostic Report",
+                    "message": message,
+                    "notification_id": "ensto_ble_diagnostic"
+                }
+            )
+
+            _LOGGER.info("BLE diagnostic report generated - check notifications and %s", log_path)
+
+        async def force_reconnect(call: ServiceCall) -> None:
+            """Force reconnection of heaters through best available proxy."""
+            # Extract the target entity from service call data
+            target_entity = call.data.get("entity_id")
+
+            if not target_entity:
+                # If no target, reconnect all heaters
+                _LOGGER.info("Force reconnect requested for all heaters")
+                for entry_id in hass.data[DOMAIN]:
+                    manager = hass.data[DOMAIN][entry_id]
+                    try:
+                        # Clear cooldown to allow immediate reconnect
+                        manager._last_reconnect_attempt = None
+
+                        if manager.client and manager.client.is_connected:
+                            await manager.client.disconnect()
+                        manager.client = None
+                        manager._was_connected = False
+
+                        await manager.connect()
+                        _LOGGER.info(
+                            "Force reconnect: %s now connected via %s (RSSI: %s)",
+                            manager.device_name or manager.mac_address,
+                            manager._last_proxy,
+                            manager._last_rssi
+                        )
+                    except Exception as e:
+                        _LOGGER.error(
+                            "Force reconnect failed for %s: %s",
+                            manager.device_name or manager.mac_address, e
+                        )
+                return
+
+            # Handle specific entity target
+            if isinstance(target_entity, list):
+                entity_ids = target_entity
+            else:
+                entity_ids = [target_entity]
+
+            entity_registry = er.async_get(hass)
+
+            for entity_id in entity_ids:
+                entity_entry = entity_registry.async_get(entity_id)
+                if not entity_entry:
+                    continue
+
+                config_entry_id = entity_entry.config_entry_id
+                if config_entry_id not in hass.data[DOMAIN]:
+                    continue
+
+                manager = hass.data[DOMAIN][config_entry_id]
+                try:
+                    # Clear cooldown
+                    manager._last_reconnect_attempt = None
+
+                    if manager.client and manager.client.is_connected:
+                        await manager.client.disconnect()
+                    manager.client = None
+                    manager._was_connected = False
+
+                    await manager.connect()
+                    _LOGGER.info(
+                        "Force reconnect: %s now connected via %s (RSSI: %s)",
+                        manager.device_name or manager.mac_address,
+                        manager._last_proxy,
+                        manager._last_rssi
+                    )
+                except Exception as e:
+                    _LOGGER.error(
+                        "Force reconnect failed for %s: %s",
+                        manager.device_name or manager.mac_address, e
+                    )
+
+        async def unpair_device(call: ServiceCall) -> None:
+            """Unpair device to clear BLE bonding keys and fix auth failures."""
+            target_entity = call.data.get("entity_id")
+
+            if not target_entity:
+                # If no target, unpair all heaters
+                _LOGGER.info("Unpair requested for all heaters")
+                for entry_id in hass.data[DOMAIN]:
+                    manager = hass.data[DOMAIN][entry_id]
+                    try:
+                        success = await manager.unpair_device()
+                        if success:
+                            _LOGGER.info(
+                                "Unpaired %s - bonding keys cleared",
+                                manager.device_name or manager.mac_address
+                            )
+                    except Exception as e:
+                        _LOGGER.error(
+                            "Unpair failed for %s: %s",
+                            manager.device_name or manager.mac_address, e
+                        )
+                return
+
+            # Handle specific entity target
+            if isinstance(target_entity, list):
+                entity_ids = target_entity
+            else:
+                entity_ids = [target_entity]
+
+            entity_registry = er.async_get(hass)
+
+            for entity_id in entity_ids:
+                entity_entry = entity_registry.async_get(entity_id)
+                if not entity_entry:
+                    continue
+
+                config_entry_id = entity_entry.config_entry_id
+                if config_entry_id not in hass.data[DOMAIN]:
+                    continue
+
+                manager = hass.data[DOMAIN][config_entry_id]
+                try:
+                    success = await manager.unpair_device()
+                    if success:
+                        _LOGGER.info(
+                            "Unpaired %s - bonding keys cleared",
+                            manager.device_name or manager.mac_address
+                        )
+                except Exception as e:
+                    _LOGGER.error(
+                        "Unpair failed for %s: %s",
+                        manager.device_name or manager.mac_address, e
+                    )
+
         # Only register services if they don't already exist
         if not hass.services.has_service(DOMAIN, SERVICE_SET_TIME):
             hass.services.async_register(
@@ -263,6 +517,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 set_calendar_day,
             )
 
+        if not hass.services.has_service(DOMAIN, SERVICE_DIAGNOSE_BLE):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_DIAGNOSE_BLE,
+                diagnose_ble,
+            )
+
+        if not hass.services.has_service(DOMAIN, SERVICE_FORCE_RECONNECT):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_FORCE_RECONNECT,
+                force_reconnect,
+            )
+
+        if not hass.services.has_service(DOMAIN, SERVICE_UNPAIR_DEVICE):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_UNPAIR_DEVICE,
+                unpair_device,
+            )
+
         # Set up the platforms
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         
@@ -279,7 +554,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         manager = hass.data[DOMAIN].pop(entry.entry_id)
         # Remove the device data from storage file
-        await manager.storage_manager.async_remove_device_data(manager.mac_address)
+        # DISABLED: This was causing factory_reset_id to be deleted on every restart/reload
+        # Only remove storage data when actually deleting the integration entry
+        # await manager.storage_manager.async_remove_device_data(manager.mac_address)
         await manager.cleanup()
     
     # Only remove services if this is the last config entry for the domain
@@ -287,5 +564,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.services.async_remove(DOMAIN, SERVICE_SET_TIME)
         hass.services.async_remove(DOMAIN, SERVICE_GET_CALENDAR_DAY)
         hass.services.async_remove(DOMAIN, SERVICE_SET_CALENDAR_DAY)
+        hass.services.async_remove(DOMAIN, SERVICE_DIAGNOSE_BLE)
+        hass.services.async_remove(DOMAIN, SERVICE_FORCE_RECONNECT)
 
     return unload_ok

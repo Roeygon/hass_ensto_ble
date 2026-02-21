@@ -4,8 +4,10 @@ from datetime import timedelta
 # Domain identifier for Home Assistant
 DOMAIN = "hass_ensto_ble"
 
-# Scan interval in seconds for the number.py, sensor.py, select.py and switch.py
-SCAN_INTERVAL = timedelta(seconds=30)
+# Scan interval for polling entities (number.py, sensor.py, select.py, switch.py)
+# Increased from 30s to 120s to reduce BLE traffic and improve connection stability
+# Most thermostat values don't change rapidly - 2 minute updates are sufficient
+SCAN_INTERVAL = timedelta(seconds=120)
 
 # Signal identifier format for device updates
 # Used with async_dispatcher_send to notify entities of state changes

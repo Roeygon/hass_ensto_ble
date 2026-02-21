@@ -14,8 +14,10 @@ from asyncio import sleep
 
 from .const import DOMAIN, SIGNAL_DATETIME_UPDATE
 from .base_entity import EnstoBaseEntity
+from .ensto_thermostat_manager import _BLEDiagLogger
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant,

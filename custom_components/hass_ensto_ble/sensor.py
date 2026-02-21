@@ -26,8 +26,10 @@ from homeassistant.helpers import entity_registry
 
 from .const import DOMAIN, SIGNAL_ENSTO_UPDATE, SIGNAL_DATETIME_UPDATE, REAL_TIME_INDICATION_UUID, SCAN_INTERVAL
 from .base_entity import EnstoBaseEntity
+from .ensto_thermostat_manager import _BLEDiagLogger
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 UNIT_MINUTES = "min"
 
@@ -89,10 +91,10 @@ async def async_setup_entry(
     # Check floor sensor availability
     data = await manager.read_split_characteristic(REAL_TIME_INDICATION_UUID)
     sensors = []
-    
+
     if data:
         parsed_data = manager.parse_real_time_indication(data)
-        
+
         # Add sensors
         sensors.extend([
             EnstoTemperatureSensor(manager, "room"),
@@ -109,12 +111,15 @@ async def async_setup_entry(
             EnstoNameSensor(manager),
             EnstoCurrentPowerSensor(manager),
             EnstoEnergySensor(manager),
+            EnstoDisconnectSensor(manager),  # BLE disconnection tracking
+            EnstoRSSISensor(manager),  # BLE signal strength
+            EnstoProxySensor(manager),  # Bluetooth proxy source
         ])
 
         # Add floor sensor only if value exists and is non-zero
         if parsed_data.get("floor_temperature", 0) != 0:
             sensors.append(EnstoTemperatureSensor(manager, "floor"))
-    
+
     async_add_entities(sensors, True)
 
 class EnstoTemperatureSensor(EnstoBaseSensor):
@@ -504,3 +509,141 @@ class EnstoEnergySensor(EnstoBaseEntity, SensorEntity, RestoreEntity):
 
         except Exception as e:
             _LOGGER.error("Error updating energy sensor for [%s]: %s", self._manager.mac_address, e)
+
+
+class EnstoDisconnectSensor(EnstoBaseEntity, SensorEntity):
+    """Sensor for tracking BLE connection state and disconnection events."""
+
+    _attr_scan_interval = SCAN_INTERVAL
+    _attr_has_entity_name = True
+
+    def __init__(self, manager):
+        """Initialize the connection tracking sensor."""
+        super().__init__(manager)
+        self._attr_name = "Connection"
+        self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_connection"
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        self._attr_icon = "mdi:bluetooth-connect"
+        self._attr_native_value = "unknown"
+        self._attr_extra_state_attributes = {}
+
+    async def async_update(self) -> None:
+        """Update connection statistics."""
+        try:
+            stats = self._manager.get_disconnect_stats()
+
+            # Main state: connected/disconnected with downtime if applicable
+            if stats['connected']:
+                self._attr_native_value = "connected"
+                self._attr_icon = "mdi:bluetooth-connect"
+            else:
+                downtime = stats.get('current_downtime_seconds')
+                if downtime:
+                    if downtime < 60:
+                        self._attr_native_value = f"disconnected ({int(downtime)}s)"
+                    else:
+                        self._attr_native_value = f"disconnected ({int(downtime/60)}m)"
+                else:
+                    self._attr_native_value = "disconnected"
+                self._attr_icon = "mdi:bluetooth-off"
+
+            self._attr_extra_state_attributes = {
+                'connected': stats['connected'],
+                'total_disconnects': stats['total_disconnects'],
+                'disconnects_last_hour': stats['disconnects_last_hour'],
+                'disconnects_last_24h': stats['disconnects_last_24h'],
+                'last_disconnect': stats['last_disconnect'],
+                'last_connected': stats['last_connected'],
+                'current_downtime_seconds': stats.get('current_downtime_seconds'),
+                'avg_downtime_seconds': stats.get('avg_downtime_seconds'),
+                'last_rssi': stats.get('last_rssi'),
+                'last_proxy': stats.get('last_proxy'),
+                'last_error': stats.get('last_error'),
+                'last_operation': stats.get('last_operation'),
+                'problem_operations': stats.get('operations_causing_disconnects', {}),
+                'recent_events': stats.get('recent_events', []),
+                'available_proxies': stats.get('available_proxies', []),  # All proxies at last connect
+            }
+        except Exception as e:
+            _LOGGER.error("Error updating connection sensor for [%s]: %s", self._manager.mac_address, e)
+
+
+class EnstoRSSISensor(EnstoBaseEntity, SensorEntity):
+    """Sensor for BLE signal strength (RSSI)."""
+
+    _attr_scan_interval = SCAN_INTERVAL
+    _attr_has_entity_name = True
+
+    def __init__(self, manager):
+        """Initialize the RSSI sensor."""
+        super().__init__(manager)
+        self._attr_name = "Signal strength"
+        self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_rssi"
+        self._attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
+        self._attr_state_class = SensorStateClass.MEASUREMENT
+        self._attr_native_unit_of_measurement = "dBm"
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        self._attr_icon = "mdi:bluetooth-audio"
+        self._attr_native_value = None
+
+    async def async_update(self) -> None:
+        """Update RSSI value.
+
+        Shows actual connection RSSI when connected, falls back to advertisement RSSI.
+        """
+        try:
+            # Prefer actual connection RSSI (tracked during connect/reconnect)
+            if self._manager._last_rssi is not None and self._manager._was_connected:
+                self._attr_native_value = self._manager._last_rssi
+            else:
+                # Fallback to advertisement RSSI
+                info = self._manager.get_ble_signal_info()
+                if info:
+                    self._attr_native_value = info.get('rssi')
+        except Exception as e:
+            _LOGGER.error("Error updating RSSI sensor for [%s]: %s", self._manager.mac_address, e)
+
+
+class EnstoProxySensor(EnstoBaseEntity, SensorEntity):
+    """Sensor for Bluetooth proxy source."""
+
+    _attr_scan_interval = SCAN_INTERVAL
+    _attr_has_entity_name = True
+
+    def __init__(self, manager):
+        """Initialize the proxy sensor."""
+        super().__init__(manager)
+        self._attr_name = "Bluetooth proxy"
+        self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_proxy"
+        self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        self._attr_icon = "mdi:router-wireless"
+        self._attr_native_value = None
+        self._attr_extra_state_attributes = {}
+
+    async def async_update(self) -> None:
+        """Update proxy information.
+
+        Shows the actual connection proxy (not advertisement source).
+        Falls back to advertisement data if no connection established yet.
+        """
+        try:
+            # Use actual connection proxy (tracked during connect/reconnect)
+            if self._manager._last_proxy:
+                self._attr_native_value = self._manager._last_proxy
+                self._attr_extra_state_attributes = {
+                    'connection_rssi': self._manager._last_rssi,
+                    'connected': self._manager._was_connected,
+                    'available_proxies': self._manager._available_proxies,
+                }
+            else:
+                # Fallback to advertisement data if no connection yet
+                info = self._manager.get_ble_signal_info()
+                if info:
+                    self._attr_native_value = info.get('source_name')
+                    self._attr_extra_state_attributes = {
+                        'advertisement_rssi': info.get('rssi'),
+                        'connected': False,
+                        'note': 'No connection yet - showing advertisement source',
+                    }
+        except Exception as e:
+            _LOGGER.error("Error updating proxy sensor for [%s]: %s", self._manager.mac_address, e)
