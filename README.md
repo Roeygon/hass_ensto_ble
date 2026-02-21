@@ -1,9 +1,10 @@
-![GitHub Release](https://img.shields.io/github/v/release/ExMacro/hass_ensto_ble)
-![GitHub commit activity](https://img.shields.io/github/commit-activity/m/ExMacro/hass_ensto_ble)
-![GitHub License](https://img.shields.io/github/license/ExMacro/hass_ensto_ble)
-[![Installs](https://img.shields.io/badge/dynamic/json?color=41BDF5&logo=home-assistant&label=installs&suffix=%20total&cacheSeconds=15600&url=https://analytics.home-assistant.io/custom_integrations.json&query=$.hass_ensto_ble.total)](https://github.com/ExMacro/hass_ensto_ble)
+![GitHub License](https://img.shields.io/github/license/Roeygon/hass_ensto_ble)
 
-# Hass Ensto BLE
+# Hass Ensto BLE (Roeygon fork)
+
+> **This is a personal fork of [ExMacro/hass_ensto_ble](https://github.com/ExMacro/hass_ensto_ble).**
+> It tracks the upstream `custom` branch and adds reliability enhancements for
+> multi-proxy BLE environments. Currently based on upstream **v0.5.6**.
 
 Custom component to read and write data from Ensto BLE thermostats.
 
@@ -18,13 +19,103 @@ Custom component to read and write data from Ensto BLE thermostats.
 
 ## Installation
 
-### HACS
+### Install this fork via HACS (recommended)
+
+HACS supports installing from any GitHub repository, not just the default catalogue.
+
+1. In Home Assistant open **HACS → ⋮ (top-right menu) → Custom repositories**
+2. Paste `https://github.com/Roeygon/hass_ensto_ble` and set category to **Integration**, click **Add**
+3. The repository now appears in HACS. Click it → **Download** → pick branch **`custom`**
+4. Restart Home Assistant
+5. Navigate to **Settings → Devices & services → Add Integration** and search for "Hass Ensto BLE"
+
+> **Updating later:** In HACS find the integration → **Redownload** → select branch `custom` again → restart HA.
+
+### Install this fork manually
+
+1. Download the `custom_components/hass_ensto_ble/` folder from this repository's `custom` branch:
+   `https://github.com/Roeygon/hass_ensto_ble/tree/custom/custom_components/hass_ensto_ble`
+2. Copy the entire `hass_ensto_ble` folder into your HA config directory:
+   `/config/custom_components/hass_ensto_ble/`
+3. Restart Home Assistant
+4. Navigate to **Settings → Devices & services → Add Integration** and search for "Hass Ensto BLE"
+
+### Install upstream release via HACS (no custom features)
 
 1. Search for `HASS Ensto BLE` in HACS default repositories
 2. Download the latest release
 3. Restart Home Assistant
 4. Navigate to **Settings → Devices & services → Add Integration**
 5. Search for "Hass Ensto BLE"
+
+---
+
+## Custom features in this fork
+
+The following enhancements are added on top of upstream v0.5.6.
+They are designed for setups with multiple ESP32 Bluetooth proxies.
+
+### Smart proxy selection
+When multiple proxies see the same heater, the integration picks the one with the
+strongest RSSI. Proxies that recently failed are put on a temporary exclusion list
+so retries automatically try the next-best option.
+
+### Force reconnect to a better proxy
+If a heater is already connected but a significantly stronger proxy becomes available
+(default threshold: 15 dBm improvement), the integration drops and re-establishes
+the connection through the better proxy.
+
+### AUTH_FAILED adapter blacklist
+When a proxy returns `AuthenticationFailed`, it is avoided for 10 minutes for that
+heater. This prevents a broken bond on one proxy from blocking all connection attempts.
+
+### Bond corruption auto-unpair
+If a proxy returns `Insufficient Authorization`, the integration automatically clears
+the local BLE bonding keys so the heater can re-pair cleanly on the next attempt.
+
+### `unpair_device` service
+Manually clear BLE bonding keys for one or all heaters via Developer Tools.
+Useful when `AuthenticationFailed` errors persist after a proxy restart.
+
+```yaml
+service: hass_ensto_ble.unpair_device
+target:
+  entity_id: sensor.your_heater_temperature  # omit target to unpair all
+```
+
+### `force_reconnect` service
+Force one or all heaters to drop their current connection and reconnect through the
+best available proxy immediately.
+
+```yaml
+service: hass_ensto_ble.force_reconnect
+target:
+  entity_id: sensor.your_heater_temperature  # omit target to reconnect all
+```
+
+### `diagnose_ble` service
+Compares RSSI of Ensto heaters vs other BLE devices across all proxies and writes
+a summary to `/config/logs/ensto_ble_diagnostics.log`. Also creates a persistent
+HA notification with a brief summary.
+
+```yaml
+service: hass_ensto_ble.diagnose_ble
+```
+
+### BLE diagnostic log
+Errors, warnings, proxy selections, auth failures, and reconnect events are written
+to a dedicated log file at `/config/logs/ensto_ble_diagnostics.log`, separate from
+the main HA log.
+
+### Startup grace period
+Disconnection tracking is suppressed for the first few minutes after HA starts,
+preventing spurious disconnect counters caused by the normal boot sequence.
+
+### Slower scan interval
+`SCAN_INTERVAL` is set to 120 s (upstream default: 30 s) to reduce BLE congestion
+in multi-heater, multi-proxy environments.
+
+---
 
 ## Initial Setup
 
