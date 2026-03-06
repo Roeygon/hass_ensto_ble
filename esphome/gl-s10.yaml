@@ -11,21 +11,8 @@ esphome:
   name: ${name}
   name_add_mac_suffix: false
   friendly_name: ${friendly_name}
-  compile_process_limit: 4
-  on_boot:
-    priority: -100
-    then:
-      - logger.log: "GL-S10 booted - BLE proxy starting"
 
-# Enable logging with BLE activity visible
 logger:
-  level: DEBUG
-  logs:
-    # Reduce noise from other components
-    component: INFO
-    api: INFO
-    ethernet: INFO
-    esp32_ble_tracker: INFO
 
 # Enable Home Assistant API with reboot timeout for recovery
 api:
@@ -40,17 +27,18 @@ ota:
 # NOTE: GL-S10 uses ETHERNET (configured by the package), not WiFi!
 # No wifi: section needed - the package handles ethernet configuration
 
-# ============================================
-# DIAGNOSTIC SENSORS - visible in Home Assistant
-# ============================================
+# Passive scanning with 50% duty cycle for stability
+esp32_ble_tracker:
+  scan_parameters:
+    interval: 320ms
+    window: 160ms
+    active: false
 
+bluetooth_proxy:
+  active: true
+
+# Minimal diagnostics
 sensor:
-  # Uptime in seconds
-  - platform: uptime
-    name: "Uptime"
-    entity_category: diagnostic
-
-  # Free heap memory with auto-restart on low memory
   - platform: template
     name: "Free Memory"
     id: free_mem
@@ -68,21 +56,30 @@ sensor:
           - delay: 5s
           - button.press: restart_button
 
-text_sensor:
-  # ESPHome version
-  - platform: version
-    name: "ESPHome Version"
-    entity_category: diagnostic
-
 binary_sensor:
-  # Connection status
   - platform: status
     name: "Status"
     entity_category: diagnostic
 
 button:
-  # Remote restart button
   - platform: restart
     name: "Restart"
     id: restart_button
     entity_category: config
+
+  - platform: template
+    name: "Erase BLE Bonds"
+    entity_category: config
+    on_press:
+      - lambda: |-
+          int dev_num = esp_ble_get_bond_device_num();
+          ESP_LOGI("ble_bond", "Erasing %d BLE bonds from NVS", dev_num);
+          if (dev_num > 0) {
+            esp_ble_bond_dev_t *dev_list = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * dev_num);
+            esp_ble_get_bond_device_list(&dev_num, dev_list);
+            for (int i = 0; i < dev_num; i++) {
+              esp_ble_remove_bond_device(dev_list[i].bd_addr);
+            }
+            free(dev_list);
+          }
+          ESP_LOGI("ble_bond", "BLE bond erase complete");

@@ -9,19 +9,23 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 
 from .const import (
     DOMAIN,
-    SIGNAL_DATETIME_UPDATE,
-    CURRENCY_MAP,
 )
 
 from .config_flow import CONF_CURRENCY, DEFAULT_CURRENCY
-from .ensto_thermostat_manager import EnstoThermostatManager
+from .ensto_thermostat_manager import EnstoThermostatManager, _BLEDiagLogger, _write_ble_diag_log
+from .storage_manager import EnstoStorageManager
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
+
+# Type alias for config entry with runtime data
+type EnstoConfigEntry = ConfigEntry[EnstoThermostatManager]
 
 # List of supported platforms for this integration
 PLATFORMS = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT, Platform.NUMBER, Platform.DATETIME]
@@ -30,10 +34,14 @@ PLATFORMS = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT, Platform.NUMBER,
 SERVICE_SET_TIME = "set_device_time"
 SERVICE_GET_CALENDAR_DAY = "get_calendar_day"
 SERVICE_SET_CALENDAR_DAY = "set_calendar_day"
+SERVICE_DIAGNOSE_BLE = "diagnose_ble"
+SERVICE_FORCE_RECONNECT = "force_reconnect"
+SERVICE_UNPAIR_DEVICE = "unpair_device"
+SERVICE_WAIT_FOR_SYNC = "wait_for_sync_button"
 
 GET_DAY_SCHEMA = vol.Schema({
     vol.Required("day"): vol.Range(min=1, max=7)
-})
+}, extra=vol.ALLOW_EXTRA)
 
 SET_DAY_SCHEMA = vol.Schema({
     vol.Required("day"): vol.Range(min=1, max=7),
@@ -48,40 +56,73 @@ SET_DAY_SCHEMA = vol.Schema({
             vol.Required("enabled"): bool
         })
     ])
-})
+}, extra=vol.ALLOW_EXTRA)
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> bool:
     """Set up Ensto BLE from a config entry."""
+
+    # Migrate old entries without unique_id
+    if entry.unique_id is None:
+        hass.config_entries.async_update_entry(
+            entry, unique_id=entry.data["mac_address"]
+        )
+        _LOGGER.debug("Migrated config entry %s to have unique_id", entry.data["mac_address"])
+
     try:
         # Initialize the thermostat manager
         manager = EnstoThermostatManager(hass, entry.data["mac_address"])
-        
-        # Setup scanner and verify connection
+
+        # Setup scanner and attempt initial connection
         manager.setup()
-        await manager.ensure_connection()
-        
-        # Store the manager instance
-        hass.data.setdefault(DOMAIN, {})
-        hass.data[DOMAIN][entry.entry_id] = manager
 
-        # Read device information
-        manager.sw_version = await manager.read_software_revision()
-        manager.hw_version = await manager.read_hardware_revision()
+        # Store the manager instance NOW so service calls work even if connection fails.
+        # This allows wait_for_sync_button to be called when bond corruption prevents setup.
+        entry.runtime_data = manager
 
-        # Update config entry title with current info
-        title = f"{manager.model_number or 'Unknown Model'} {manager.device_name or entry.data['mac_address']}"
-        hass.config_entries.async_update_entry(entry, title=title)
-
-        # Initialize device currency from config flow
+        connection_ok = False
         try:
-            config_currency = entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY)
-            success = await manager.write_energy_unit(config_currency, 0.0)
-            
-            if not success:
-                _LOGGER.warning("Failed to set device currency")
-                
-        except Exception as e:
-            _LOGGER.warning("Failed to initialize device currency: %s", e)
+            await manager.ensure_connection()
+            connection_ok = True
+        except Exception as conn_err:
+            err_str = str(conn_err)
+            device_visible = bool(manager._available_proxies)  # Device was seen by at least one proxy
+
+            if device_visible:
+                # Device is advertising (visible to proxies) but connection failed.
+                # This covers bond corruption (AUTH_FAILED) and temporary failures.
+                # Run in degraded mode — entities show unavailable, services available.
+                # Periodic polling will reconnect once bond is fixed.
+                _LOGGER.warning(
+                    "Connection failed during setup for %s (%s) — "
+                    "integration running in degraded mode (device visible, bond issue likely). "
+                    "Use hass_ensto_ble.wait_for_sync_button to recover if needed.",
+                    entry.data["mac_address"], err_str[:60]
+                )
+                _write_ble_diag_log(
+                    f"SETUP_DEGRADED | {entry.data['mac_address']} | "
+                    f"Connection failed at startup: {err_str[:80]}"
+                )
+            else:
+                # Device not visible to any proxy (off, out of range) - retry later
+                raise ConfigEntryNotReady from conn_err
+
+        if connection_ok:
+            # Read device information (only possible when connected)
+            manager.sw_version = await manager.read_software_revision()
+            manager.hw_version = await manager.read_hardware_revision()
+
+            # Update config entry title with current info
+            title = f"{manager.model_number or 'Unknown Model'} {manager.device_name or entry.data['mac_address']}"
+            hass.config_entries.async_update_entry(entry, title=title)
+
+            # Initialize device currency from config flow
+            try:
+                config_currency = entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY)
+                success = await manager.write_energy_unit(config_currency, 0.0)
+                if not success:
+                    _LOGGER.warning("Failed to set device currency")
+            except Exception as e:
+                _LOGGER.warning("Failed to initialize device currency: %s", e)
 
         async def set_device_time(call: ServiceCall) -> None:
             """Set device time to match Home Assistant time."""
@@ -115,7 +156,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 config_entry_id = entity_entry.config_entry_id
                 
                 # Get the correct thermostat manager instance for this device
-                manager = hass.data[DOMAIN][config_entry_id]
+                config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                manager = config_entry.runtime_data
                 
                 # Read current DST settings from the device
                 current_dst_settings = await manager.read_daylight_saving()
@@ -156,90 +198,515 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         timezone_offset=tz_offset
                     )
                     
-                    _LOGGER.debug("Action [Set Device Time] for [%s]: successfully set time with DST=%s, offset=%d min", 
+                    _LOGGER.debug("Action [Set Device Time] for [%s]: successfully set time with DST=%s, offset=%d min",
                                 manager.mac_address, dst_enabled, tz_offset)
-                                        
+
                     # Notify only datetime sensor to update
-                    async_dispatcher_send(hass, SIGNAL_DATETIME_UPDATE.format(manager.mac_address))
+                    async_dispatcher_send(hass, f"ensto_datetime_update_{manager.mac_address}")
                 else:
                     _LOGGER.error("Action [Set Device Time] for [%s]: failed to set time", manager.mac_address)
 
         async def get_calendar_day(call: ServiceCall) -> None:
                     """Get calendar day programs service."""
-                    # Extract the target entity from service call data
-                    target_entity = call.data.get("entity_id")
-                        
-                    if not target_entity:
-                        _LOGGER.error("No target entity specified")
+                    # Get device_id from target
+                    device_ids = call.data.get("target", [])
+                    if not device_ids:
+                        _LOGGER.error("Action [Get Calendar Day]: no target device specified")
                         return
 
-                    # We only process first entity if multiple are provided
-                    if isinstance(target_entity, list):
-                        entity_id = target_entity[0]
-                    else:
-                        entity_id = target_entity
+                    if not isinstance(device_ids, list):
+                        device_ids = [device_ids]
 
-                    # Get the entity registry entry for the target
-                    entity_registry = er.async_get(hass)
-                    entity_entry = entity_registry.async_get(entity_id)
-                    
-                    # Get config entry id from entity entry
-                    config_entry_id = entity_entry.config_entry_id
-                    
-                    # Get the correct thermostat manager instance for this device
-                    manager = hass.data[DOMAIN][config_entry_id]
-                    
-                    # Read calendar day
                     day = call.data["day"]
-                    result = await manager.read_calendar_day(day)
-                    
-                    if result:
-                        enabled_programs = [p for p in result['programs'] if p['enabled']]
-                        programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
-                        _LOGGER.debug("Updated %s Calendar Day %d for %s: %d programs loaded [%s]",
-                                      manager.device_name or "Unknown Device", day, manager.mac_address,
-                                      len(enabled_programs), programs_str)
-                    else:
-                        _LOGGER.error("Action [Get Calendar Day %d] for [%s]: failed to read", day, manager.mac_address)
+                    device_registry = dr.async_get(hass)
+
+                    for device_id in device_ids:
+                        # Find config entry for this device
+                        device_entry = device_registry.async_get(device_id)
+
+                        if not device_entry:
+                            _LOGGER.error("Action [Get Calendar Day %d]: device not found %s", day, device_id)
+                            continue
+
+                        # Get config entry from device
+                        config_entry_id = next(iter(device_entry.config_entries))
+                        config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                        manager = config_entry.runtime_data
+
+                        # Read calendar day
+                        result = await manager.read_calendar_day(day)
+
+                        if result:
+                            enabled_programs = [p for p in result['programs'] if p['enabled']]
+                            programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
+                            _LOGGER.info("Action [Get Calendar Day %d] for [%s] (%s): %d programs [%s]",
+                                    day, manager.device_name or "Unknown", manager.mac_address, len(enabled_programs), programs_str)
+                        else:
+                            _LOGGER.error("Action [Get Calendar Day %d] for [%s] (%s): failed to read", 
+                                    day, manager.device_name or "Unknown", manager.mac_address)
 
         async def set_calendar_day(call: ServiceCall) -> None:
-            """Set calendar day programs service."""
-            # Extract the target entity from service call data
-            target_entity = call.data.get("entity_id")
-                
-            if not target_entity:
-                _LOGGER.error("No target entity specified")
+                    """Set calendar day programs service."""
+                    # Get device_id from target
+                    device_ids = call.data.get("target", [])
+                    if not device_ids:
+                        _LOGGER.error("Action [Set Calendar Day]: no target device specified")
+                        return
+
+                    if not isinstance(device_ids, list):
+                        device_ids = [device_ids]
+
+                    day = call.data["day"]
+                    programs = call.data["programs"]
+                    device_registry = dr.async_get(hass)
+
+                    for device_id in device_ids:
+                        # Find config entry for this device
+                        device_entry = device_registry.async_get(device_id)
+
+                        if not device_entry:
+                            _LOGGER.error("Action [Set Calendar Day %d]: device not found %s", day, device_id)
+                            continue
+
+                        # Get config entry from device
+                        config_entry_id = next(iter(device_entry.config_entries))
+                        config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                        manager = config_entry.runtime_data
+
+                        # Write calendar day
+                        success = await manager.write_calendar_day(day, programs)
+
+                        if success:
+                            enabled_programs = [p for p in programs if p['enabled']]
+                            programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
+                            _LOGGER.info("Action [Set Calendar Day %d] for [%s] (%s): %d programs saved [%s]",
+                                    day, manager.device_name or "Unknown", manager.mac_address, len(enabled_programs), programs_str)
+                        else:
+                            _LOGGER.error("Action [Set Calendar Day %d] for [%s] (%s): failed to write", 
+                                    day, manager.device_name or "Unknown", manager.mac_address)
+
+        async def diagnose_ble(call: ServiceCall) -> None:
+            """Run BLE environment diagnostics to compare Ensto vs other devices."""
+            import os
+            from datetime import datetime
+
+            # Get any manager instance (they all have access to the same BLE data)
+            manager = None
+            all_managers = []
+            for config_entry in hass.config_entries.async_entries(DOMAIN):
+                mgr = config_entry.runtime_data
+                all_managers.append(mgr)
+                if manager is None:
+                    manager = mgr
+
+            if not manager:
+                _LOGGER.error("No Ensto devices configured")
                 return
 
-            # We only process first entity if multiple are provided
-            if isinstance(target_entity, list):
-                entity_id = target_entity[0]
-            else:
-                entity_id = target_entity
+            # Run diagnostics
+            result = manager.diagnose_ble_environment()
 
-            # Get the entity registry entry for the target
-            entity_registry = er.async_get(hass)
-            entity_entry = entity_registry.async_get(entity_id)
-            
-            # Get config entry id from entity entry
-            config_entry_id = entity_entry.config_entry_id
-            
-            # Get the correct thermostat manager instance for this device
-            manager = hass.data[DOMAIN][config_entry_id]
-            
-            # Write calendar day
-            day = call.data["day"]
-            programs = call.data["programs"]
-            success = await manager.write_calendar_day(day, programs)
-            
-            if success:
-                enabled_programs = [p for p in programs if p['enabled']]
-                programs_str = ", ".join([f"{p['start_hour']:02d}:{p['start_minute']:02d}-{p['end_hour']:02d}:{p['end_minute']:02d} {p['temp_offset']:+.1f}°C" for p in enabled_programs])
-                _LOGGER.debug("Updated %s Calendar Day %d for %s: %d programs saved [%s]",
-                              manager.device_name or "Unknown Device", day, manager.mac_address,
-                              len(enabled_programs), programs_str)
+            # Build summary for log file
+            log_path = "/config/logs/ensto_ble_diagnostics.log"
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            log_lines = [
+                f"\n{'='*60}",
+                f"[{timestamp}] BLE DIAGNOSTIC SUMMARY",
+                f"{'='*60}",
+            ]
+
+            # Add connection stats from all managers
+            log_lines.append("\n--- HEATER CONNECTION STATUS ---")
+            for mgr in all_managers:
+                stats = mgr.get_disconnect_stats()
+                name = mgr.device_name or mgr.mac_address
+                log_lines.append(f"{name}:")
+                log_lines.append(f"  Connected: {stats['connected']}")
+                log_lines.append(f"  Current RSSI: {stats.get('last_rssi')} dBm")
+                log_lines.append(f"  Current Proxy: {stats.get('last_proxy')}")
+                log_lines.append(f"  Disconnects (1h/24h/total): {stats['disconnects_last_hour']}/{stats['disconnects_last_24h']}/{stats['total_disconnects']}")
+                if stats.get('avg_downtime_seconds'):
+                    log_lines.append(f"  Avg Downtime: {stats['avg_downtime_seconds']:.1f}s")
+                if stats.get('operations_causing_disconnects'):
+                    log_lines.append(f"  Problem Operations: {stats['operations_causing_disconnects']}")
+                if stats.get('available_proxies'):
+                    proxy_str = ", ".join([f"{p['proxy']}:{p['rssi']}dBm{'*' if p['selected'] else ''}" for p in stats['available_proxies']])
+                    log_lines.append(f"  Available Proxies: [{proxy_str}]")
+
+            # Add environment comparison
+            if 'error' not in result:
+                log_lines.append("\n--- BLE ENVIRONMENT COMPARISON ---")
+                log_lines.append(f"Active Proxies: {', '.join(result.get('proxies', ['None']))}")
+
+                log_lines.append("\nEnsto Devices:")
+                for dev in result.get('ensto_devices', []):
+                    log_lines.append(f"  {dev['name']} ({dev['address']}): {dev['rssi']} dBm via {dev['proxy']}")
+                if result.get('avg_ensto_rssi'):
+                    log_lines.append(f"  Average: {result['avg_ensto_rssi']} dBm")
+
+                log_lines.append("\nOther BLE Devices (top 5):")
+                for dev in result.get('other_devices', [])[:5]:
+                    log_lines.append(f"  {dev['name']}: {dev['rssi']} dBm via {dev['proxy']}")
+                if result.get('avg_other_rssi'):
+                    log_lines.append(f"  Average: {result['avg_other_rssi']} dBm")
+
+                if result.get('diagnosis'):
+                    log_lines.append("\nDiagnosis:")
+                    for diag in result['diagnosis']:
+                        log_lines.append(f"  - {diag}")
+
+            log_lines.append(f"\n{'='*60}\n")
+
+            # Write to log file
+            with open(log_path, "a") as f:
+                f.write("\n".join(log_lines))
+
+            # Create persistent notification with results
+            if 'error' in result:
+                message = f"**Error:** {result['error']}"
             else:
-                _LOGGER.error("Action [Set Calendar Day %d] for [%s]: failed to write", day, manager.mac_address)
+                message = "## BLE Environment Diagnostic Report\n\n"
+
+                # Proxies
+                message += f"**Active Proxies:** {', '.join(result.get('proxies', ['None']))}\n\n"
+
+                # Ensto devices
+                message += "### Ensto Thermostats\n"
+                for dev in result.get('ensto_devices', []):
+                    message += f"- **{dev['name']}** ({dev['address']}): {dev['rssi']} dBm via {dev['proxy']}\n"
+
+                if result.get('avg_ensto_rssi'):
+                    message += f"\n**Average Ensto RSSI:** {result['avg_ensto_rssi']} dBm\n"
+
+                # Other BLE devices (top 10 for comparison)
+                message += "\n### Other BLE Devices (Top 10 by signal)\n"
+                for dev in result.get('other_devices', [])[:10]:
+                    message += f"- **{dev['name']}** ({dev['address']}): {dev['rssi']} dBm via {dev['proxy']}\n"
+
+                if result.get('avg_other_rssi'):
+                    message += f"\n**Average Other RSSI:** {result['avg_other_rssi']} dBm\n"
+
+                # Diagnosis
+                if result.get('diagnosis'):
+                    message += "\n### Diagnosis\n"
+                    for diag in result['diagnosis']:
+                        message += f"- {diag}\n"
+
+                message += f"\n\n*Full log: {log_path}*"
+
+            await hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": "BLE Diagnostic Report",
+                    "message": message,
+                    "notification_id": "ensto_ble_diagnostic"
+                }
+            )
+
+            _LOGGER.info("BLE diagnostic report generated - check notifications and %s", log_path)
+
+        async def force_reconnect(call: ServiceCall) -> None:
+            """Force reconnection of heaters through best available proxy."""
+            # Extract the target entity from service call data
+            target_entity = call.data.get("entity_id")
+
+            if not target_entity:
+                # If no target, reconnect all heaters
+                _LOGGER.info("Force reconnect requested for all heaters")
+                for config_entry in hass.config_entries.async_entries(DOMAIN):
+                    manager = config_entry.runtime_data
+                    try:
+                        # Clear cooldown and auth-failed adapter blacklist to allow immediate reconnect
+                        manager._last_reconnect_attempt = None
+                        manager._auth_failed_adapters.clear()
+
+                        if manager.client and manager.client.is_connected:
+                            await manager.client.disconnect()
+                        manager.client = None
+                        manager._was_connected = False
+
+                        # Wait for heater to start advertising and for ESP32 proxies
+                        # to scan and relay the advertisement to HA before reconnecting.
+                        await asyncio.sleep(3.0)
+
+                        await manager.connect()
+                        _LOGGER.info(
+                            "Force reconnect: %s now connected via %s (RSSI: %s)",
+                            manager.device_name or manager.mac_address,
+                            manager._last_proxy,
+                            manager._last_rssi
+                        )
+                    except Exception as e:
+                        _LOGGER.error(
+                            "Force reconnect failed for %s: %s",
+                            manager.device_name or manager.mac_address, e
+                        )
+                return
+
+            # Handle specific entity target
+            if isinstance(target_entity, list):
+                entity_ids = target_entity
+            else:
+                entity_ids = [target_entity]
+
+            entity_registry = er.async_get(hass)
+
+            for entity_id in entity_ids:
+                entity_entry = entity_registry.async_get(entity_id)
+                if not entity_entry:
+                    continue
+
+                config_entry_id = entity_entry.config_entry_id
+                config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                if not config_entry or not hasattr(config_entry, 'runtime_data'):
+                    continue
+
+                manager = config_entry.runtime_data
+                try:
+                    # Clear cooldown and auth-failed adapter blacklist
+                    manager._last_reconnect_attempt = None
+                    manager._auth_failed_adapters.clear()
+
+                    if manager.client and manager.client.is_connected:
+                        await manager.client.disconnect()
+                    manager.client = None
+                    manager._was_connected = False
+
+                    # Wait for heater to start advertising and for ESP32 proxies
+                    # to scan and relay the advertisement to HA before reconnecting.
+                    await asyncio.sleep(3.0)
+
+                    await manager.connect()
+                    _LOGGER.info(
+                        "Force reconnect: %s now connected via %s (RSSI: %s)",
+                        manager.device_name or manager.mac_address,
+                        manager._last_proxy,
+                        manager._last_rssi
+                    )
+                except Exception as e:
+                    _LOGGER.error(
+                        "Force reconnect failed for %s: %s",
+                        manager.device_name or manager.mac_address, e
+                    )
+
+        async def unpair_device(call: ServiceCall) -> None:
+            """Unpair device to clear BLE bonding keys and fix auth failures."""
+            target_entity = call.data.get("entity_id")
+
+            if not target_entity:
+                # If no target, unpair all heaters
+                _LOGGER.info("Unpair requested for all heaters")
+                for config_entry in hass.config_entries.async_entries(DOMAIN):
+                    manager = config_entry.runtime_data
+                    try:
+                        success = await manager.unpair_device()
+                        if success:
+                            _LOGGER.info(
+                                "Unpaired %s - bonding keys cleared",
+                                manager.device_name or manager.mac_address
+                            )
+                    except Exception as e:
+                        _LOGGER.error(
+                            "Unpair failed for %s: %s",
+                            manager.device_name or manager.mac_address, e
+                        )
+                return
+
+            # Handle specific entity target
+            if isinstance(target_entity, list):
+                entity_ids = target_entity
+            else:
+                entity_ids = [target_entity]
+
+            entity_registry = er.async_get(hass)
+
+            for entity_id in entity_ids:
+                entity_entry = entity_registry.async_get(entity_id)
+                if not entity_entry:
+                    continue
+
+                config_entry_id = entity_entry.config_entry_id
+                config_entry = hass.config_entries.async_get_entry(config_entry_id)
+                if not config_entry or not hasattr(config_entry, 'runtime_data'):
+                    continue
+
+                manager = config_entry.runtime_data
+                try:
+                    success = await manager.unpair_device()
+                    if success:
+                        _LOGGER.info(
+                            "Unpaired %s - bonding keys cleared",
+                            manager.device_name or manager.mac_address
+                        )
+                except Exception as e:
+                    _LOGGER.error(
+                        "Unpair failed for %s: %s",
+                        manager.device_name or manager.mac_address, e
+                    )
+
+        async def wait_for_sync_button(call: ServiceCall) -> None:
+            """Wait for sync button press and auto-connect via preferred proxy.
+
+            Instead of the user needing to time the sync button press perfectly,
+            this service:
+            1. Disconnects the heater and clears cooldowns
+            2. Sends a notification to press the sync button any time within 5 minutes
+            3. Polls the BLE advertisement for PAIRINGFLAG=1 every 5 seconds
+            4. When detected, immediately connects via gl-s10 (not hci0)
+            5. Sends a success/failure notification
+
+            This solves the problem of sync button pairings landing on hci0 instead of
+            the preferred ESP32 proxy, because the connection is initiated from the
+            HA side WHEN the heater is in pairing mode.
+            """
+            import asyncio as _asyncio
+
+            target_entity = call.data.get("entity_id")
+            if not target_entity:
+                _LOGGER.error("wait_for_sync_button requires a target entity")
+                return
+
+            if isinstance(target_entity, list):
+                entity_ids = [target_entity[0]]  # Only handle one at a time
+            else:
+                entity_ids = [target_entity]
+
+            entity_registry = er.async_get(hass)
+            entity_entry = entity_registry.async_get(entity_ids[0])
+            if not entity_entry:
+                _LOGGER.error("wait_for_sync_button: entity not found: %s", entity_ids[0])
+                return
+
+            config_entry_id = entity_entry.config_entry_id
+            config_entry = hass.config_entries.async_get_entry(config_entry_id)
+            if not config_entry or not hasattr(config_entry, 'runtime_data'):
+                _LOGGER.error("wait_for_sync_button: no manager for %s", entity_ids[0])
+                return
+
+            manager = config_entry.runtime_data
+            mac = manager.mac_address
+            device_name = manager.device_name or mac
+
+            # Clear cooldowns so gl-s10 is tried first on next connect
+            manager._auth_failed_adapters.clear()
+            manager._last_reconnect_attempt = None
+
+            # Disconnect current connection so heater is free
+            if manager.client and manager.client.is_connected:
+                try:
+                    await manager.client.disconnect()
+                except Exception:
+                    pass
+            manager.client = None
+            manager._was_connected = False
+
+            _write_ble_diag_log(
+                f"SYNC_BUTTON_WAIT | {mac} | Starting 5-minute wait for sync button press"
+            )
+
+            # Notify user
+            await hass.services.async_call(
+                "persistent_notification", "create",
+                {
+                    "title": f"Press sync button — {device_name}",
+                    "message": (
+                        f"**{device_name}** is ready for sync button pairing.\n\n"
+                        f"Press the **sync button** on the **{device_name}** heater within **5 minutes**.\n\n"
+                        f"The system will automatically connect via the correct proxy when the button is pressed."
+                    ),
+                    "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                }
+            )
+
+            MAX_WAIT = 300   # 5 minutes total
+            POLL = 5         # check every 5 seconds
+            elapsed = 0
+
+            while elapsed < MAX_WAIT:
+                await _asyncio.sleep(POLL)
+                elapsed += POLL
+
+                # Check if heater already reconnected (e.g. Factory Reset ID auth worked)
+                if manager.client and manager.client.is_connected:
+                    _write_ble_diag_log(
+                        f"SYNC_BUTTON_WAIT | {mac} | Heater already connected via {manager._last_proxy}, stopping wait"
+                    )
+                    await hass.services.async_call(
+                        "persistent_notification", "create",
+                        {
+                            "title": f"Already connected — {device_name}",
+                            "message": (
+                                f"**{device_name}** reconnected automatically via {manager._last_proxy}.\n"
+                                f"No sync button press was needed."
+                            ),
+                            "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                        }
+                    )
+                    return
+
+                # Check if heater is in pairing mode (sync button pressed)
+                if manager.is_in_pairing_mode():
+                    _write_ble_diag_log(
+                        f"SYNC_BUTTON_WAIT | {mac} | PAIRINGFLAG=1 detected after {elapsed}s — connecting immediately"
+                    )
+                    _LOGGER.info(
+                        "[%s] Sync button detected (PAIRINGFLAG=1) — connecting via preferred proxy",
+                        device_name
+                    )
+                    # Clear any lingering cooldowns right before connecting
+                    manager._auth_failed_adapters.clear()
+                    manager._last_reconnect_attempt = None
+                    try:
+                        await manager.connect()
+                        proxy = manager._last_proxy or "unknown proxy"
+                        _LOGGER.info(
+                            "[%s] Sync button pairing successful via %s",
+                            device_name, proxy
+                        )
+                        _write_ble_diag_log(
+                            f"SYNC_BUTTON_WAIT | {mac} | Successfully connected via {proxy} after sync button"
+                        )
+                        await hass.services.async_call(
+                            "persistent_notification", "create",
+                            {
+                                "title": f"Sync button paired — {device_name}",
+                                "message": (
+                                    f"**{device_name}** successfully paired via **{proxy}**!\n\n"
+                                    f"The bond is now persistent — sync button is not needed again unless "
+                                    f"the proxy loses its NVS (rare)."
+                                ),
+                                "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                            }
+                        )
+                        return
+                    except Exception as e:
+                        _LOGGER.warning(
+                            "[%s] Connect after sync button PAIRINGFLAG detection failed: %s",
+                            device_name, str(e)[:100]
+                        )
+                        _write_ble_diag_log(
+                            f"SYNC_BUTTON_WAIT | {mac} | Connect failed after PAIRINGFLAG: {str(e)[:80]}"
+                        )
+                        # Don't give up — keep waiting, user may press again
+
+            # Timeout
+            _write_ble_diag_log(
+                f"SYNC_BUTTON_WAIT | {mac} | Timeout after {MAX_WAIT}s — sync button not pressed"
+            )
+            await hass.services.async_call(
+                "persistent_notification", "create",
+                {
+                    "title": f"Sync button timeout — {device_name}",
+                    "message": (
+                        f"No sync button press detected on **{device_name}** after 5 minutes.\n\n"
+                        f"To try again: call `hass_ensto_ble.wait_for_sync_button` from Developer Tools."
+                    ),
+                    "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                }
+            )
 
         # Only register services if they don't already exist
         if not hass.services.has_service(DOMAIN, SERVICE_SET_TIME):
@@ -254,6 +721,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 DOMAIN,
                 SERVICE_GET_CALENDAR_DAY,
                 get_calendar_day,
+                schema=GET_DAY_SCHEMA,
             )
 
         if not hass.services.has_service(DOMAIN, SERVICE_SET_CALENDAR_DAY):
@@ -261,6 +729,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 DOMAIN,
                 SERVICE_SET_CALENDAR_DAY,
                 set_calendar_day,
+                schema=SET_DAY_SCHEMA,
+            )
+
+        if not hass.services.has_service(DOMAIN, SERVICE_DIAGNOSE_BLE):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_DIAGNOSE_BLE,
+                diagnose_ble,
+            )
+
+        if not hass.services.has_service(DOMAIN, SERVICE_FORCE_RECONNECT):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_FORCE_RECONNECT,
+                force_reconnect,
+            )
+
+        if not hass.services.has_service(DOMAIN, SERVICE_UNPAIR_DEVICE):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_UNPAIR_DEVICE,
+                unpair_device,
+            )
+
+        if not hass.services.has_service(DOMAIN, SERVICE_WAIT_FOR_SYNC):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_WAIT_FOR_SYNC,
+                wait_for_sync_button,
             )
 
         # Set up the platforms
@@ -272,20 +769,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.error("Error setting up Ensto BLE: %s", str(ex))
         raise ConfigEntryNotReady from ex
 
-async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+async def async_unload_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     
     if unload_ok:
-        manager = hass.data[DOMAIN].pop(entry.entry_id)
-        # Remove the device data from storage file
-        await manager.storage_manager.async_remove_device_data(manager.mac_address)
+        manager = entry.runtime_data
         await manager.cleanup()
     
     # Only remove services if this is the last config entry for the domain
-    if not hass.data[DOMAIN]:
+    remaining_entries = [
+        e for e in hass.config_entries.async_entries(DOMAIN) 
+        if e.entry_id != entry.entry_id
+    ]
+    if not remaining_entries:
         hass.services.async_remove(DOMAIN, SERVICE_SET_TIME)
         hass.services.async_remove(DOMAIN, SERVICE_GET_CALENDAR_DAY)
         hass.services.async_remove(DOMAIN, SERVICE_SET_CALENDAR_DAY)
+        hass.services.async_remove(DOMAIN, SERVICE_DIAGNOSE_BLE)
+        hass.services.async_remove(DOMAIN, SERVICE_FORCE_RECONNECT)
+        hass.services.async_remove(DOMAIN, SERVICE_WAIT_FOR_SYNC)
 
     return unload_ok
+
+async def async_remove_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> None:
+    """Remove a config entry.
+    
+    Called when user deletes the integration completely, not on disable.
+    Removes stored factory reset ID for the device.
+    """
+    storage_manager = EnstoStorageManager(hass)
+    await storage_manager.async_remove_device_data(entry.data["mac_address"])
