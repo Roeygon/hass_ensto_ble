@@ -700,6 +700,20 @@ class EnstoThermostatManager:
             ble_device = scanner_device.ble_device
             scanner = scanner_device.scanner
             source_name = scanner.name if scanner.name else scanner.source
+            source = scanner.source
+
+            # Skip excluded proxies (hci0 etc.) — EXCLUDED_PROXY_SKIP already prevents
+            # them from forming bonds, so there is nothing to clear on their side.
+            is_excluded = any(
+                p.lower() in source.lower() or p.lower() in source_name.lower()
+                for p in EXCLUDED_PROXY_PATTERNS
+            )
+            if is_excluded:
+                _write_ble_diag_log(
+                    f"UNPAIR | {device_id} | Skipping excluded proxy {source_name} "
+                    f"(EXCLUDED_PROXY_SKIP prevents bond formation)"
+                )
+                continue
 
             client = None
             try:
@@ -711,9 +725,23 @@ class EnstoThermostatManager:
                 _write_ble_diag_log(f"UNPAIR | {device_id} | Cleared bond on {source_name}")
                 unpaired_any = True
             except Exception as e:
-                _write_ble_diag_log(
-                    f"UNPAIR | {device_id} | Failed via {source_name}: {str(e)[:100]}"
-                )
+                err_str = str(e)
+                # ESPHome proxy unpair race: the proxy calls esp_ble_remove_bond_device()
+                # and then disconnects. The disconnect notification arrives at bleak-esphome
+                # BEFORE the unpair response, causing this specific error. The bond WAS
+                # cleared — treat it as success.
+                if "BluetoothDeviceUnpairingRes" in err_str or (
+                    "changed connection status" in err_str and "Unpairing" in err_str
+                ):
+                    _write_ble_diag_log(
+                        f"UNPAIR | {device_id} | Cleared bond on {source_name} "
+                        f"(disconnect raced unpair response — bond erased)"
+                    )
+                    unpaired_any = True
+                else:
+                    _write_ble_diag_log(
+                        f"UNPAIR | {device_id} | Failed via {source_name}: {err_str[:100]}"
+                    )
             finally:
                 if client is not None:
                     try:
