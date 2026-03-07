@@ -14,10 +14,12 @@ from homeassistant.helpers import device_registry as dr
 from .base_entity import EnstoBaseEntity
 from .const import SCAN_INTERVAL, CURRENCY_SYMBOLS
 from .config_flow import CONF_CURRENCY, DEFAULT_CURRENCY
+from .ensto_thermostat_manager import _BLEDiagLogger
 
 from . import EnstoConfigEntry
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant, # Home Assistant instance

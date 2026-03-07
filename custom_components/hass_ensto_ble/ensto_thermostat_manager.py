@@ -1,17 +1,134 @@
 """Support for Ensto BLE devices."""
 import logging
 import asyncio
+import time
+import os
 from typing import Optional
 from bleak import BleakClient
 from bleak.exc import BleakError
 from bleak_retry_connector import establish_connection, BleakClientWithServiceCache
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from .storage_manager import EnstoStorageManager
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 from homeassistant.util import dt as dt_util
 from .data_coordinator import EnstoRealTimeCoordinator
+
+# Grace period after startup where connection errors are logged as debug
+STARTUP_GRACE_PERIOD_SECONDS = 120  # 2 minutes
+
+# Minimum acceptable RSSI for stable BLE connection
+# Below this threshold, connections will be unstable
+MIN_RSSI_THRESHOLD = -80  # dBm
+
+# Minimum RSSI improvement required to trigger reconnection to better proxy
+# e.g., if current is -85 and best available is -70, difference is 15 dB > 10, so reconnect
+MIN_RSSI_IMPROVEMENT_FOR_RECONNECT = 10  # dB
+
+# Cooldown between reconnection attempts to prevent loops
+RECONNECT_COOLDOWN_SECONDS = 300  # 5 minutes
+
+# Circuit breaker: stop bond-corrupt loops that would otherwise run forever and slow HA
+BOND_CORRUPT_MAX_CYCLES = 5       # Stop after this many consecutive unpair cycles
+BOND_CORRUPT_BACKOFF_MINUTES = 30  # Auto-retry after this many minutes
+
+# Proxy sources to exclude from selection (e.g., internal Bluetooth adapters)
+# These will only be used as last resort if no other proxies are available
+# Use source name patterns (case-insensitive partial match)
+EXCLUDED_PROXY_PATTERNS = ["hci0", "hci1", "hci2"]  # Exclude internal BT adapters
+
+# Set to True to NEVER use excluded proxies (not even as fallback)
+# This prevents BLE bonding conflicts - all connections go through ESP32 proxies only
+# Enable this after running unpair_device service to ensure clean re-pairing via ESP32
+# NOTE: Set to False while bedroom proxy is unstable - need hci0 as emergency fallback
+BLOCK_EXCLUDED_PROXIES_COMPLETELY = False
+
+# ESP32 proxy NVS bond erase buttons — pressed when a proxy has a stale NVS bond
+# Maps source name pattern (case-insensitive partial match) → HA button entity ID
+# Check HA Developer Tools → States for exact entity IDs if these change
+PROXY_NVS_ERASE_BUTTONS: dict[str, str] = {
+    "gl-s10": "button.bluetooth_glinet_gl_s10_erase_ble_bonds",
+    "bedroom": "button.esp_ensto_bedroom_erase_ble_bonds",
+}
+
+# BLE diagnostic log file
+BLE_DIAG_LOG_PATH = "/config/logs/ensto_ble_diagnostics.log"
+
+# Set to True to redirect all BLE errors to diagnostic log instead of HA log
+REDIRECT_ERRORS_TO_DIAG_LOG = True
+
+
+def _write_ble_diag_log_sync(message: str, level: str = "INFO") -> None:
+    """Synchronous file write - run in executor to avoid blocking."""
+    os.makedirs(os.path.dirname(BLE_DIAG_LOG_PATH), exist_ok=True)
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(BLE_DIAG_LOG_PATH, "a") as f:
+        f.write(f"[{timestamp}] [{level}] {message}\n")
+
+
+def _write_ble_diag_log(message: str, level: str = "INFO") -> None:
+    """Write to dedicated BLE diagnostic log file (non-blocking when in async context).
+
+    Args:
+        message: The log message
+        level: Log level (DEBUG, INFO, WARNING, ERROR)
+    """
+    try:
+        # Check if we're running inside an async event loop
+        try:
+            loop = asyncio.get_running_loop()
+            # We're in an async context - schedule the write in an executor
+            loop.run_in_executor(None, _write_ble_diag_log_sync, message, level)
+        except RuntimeError:
+            # No running loop - we can do sync I/O safely
+            _write_ble_diag_log_sync(message, level)
+    except Exception:
+        pass  # Don't fail if logging fails
+
+
+class _BLEDiagLogger:
+    """Logger that redirects BLE errors/warnings to diagnostic file instead of HA log.
+
+    This keeps the HA core log clean while capturing all BLE diagnostics.
+    - DEBUG and INFO go to HA log as normal
+    - WARNING and ERROR go to /config/logs/ensto_ble_diagnostics.log
+    """
+
+    def __init__(self, name: str):
+        self._ha_logger = logging.getLogger(name)
+
+    def debug(self, msg, *args, **kwargs):
+        """Debug messages go to HA log as normal."""
+        self._ha_logger.debug(msg, *args, **kwargs)
+
+    def info(self, msg, *args, **kwargs):
+        """Info messages go to HA log as normal."""
+        self._ha_logger.info(msg, *args, **kwargs)
+
+    def warning(self, msg, *args, **kwargs):
+        """Warnings go to diagnostic file if redirect enabled."""
+        try:
+            formatted = msg % args if args else str(msg)
+        except (TypeError, ValueError):
+            formatted = str(msg)
+        if REDIRECT_ERRORS_TO_DIAG_LOG:
+            _write_ble_diag_log(formatted, "WARNING")
+        else:
+            self._ha_logger.warning(msg, *args, **kwargs)
+
+    def error(self, msg, *args, **kwargs):
+        """Errors go to diagnostic file if redirect enabled."""
+        try:
+            formatted = msg % args if args else str(msg)
+        except (TypeError, ValueError):
+            formatted = str(msg)
+        if REDIRECT_ERRORS_TO_DIAG_LOG:
+            _write_ble_diag_log(formatted, "ERROR")
+        else:
+            self._ha_logger.error(msg, *args, **kwargs)
+
 
 from .const import (
     MANUFACTURER_ID,
@@ -46,7 +163,8 @@ from .const import (
     FORCE_CONTROL_UUID,
 )
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 class EnstoThermostatManager:
     """Manager for Ensto BLE thermostats."""
@@ -62,6 +180,645 @@ class EnstoThermostatManager:
         self.model_number = None
         self.device_name = None
         self.real_time_coordinator = None
+        self._startup_time = time.monotonic()
+        # Connection state tracking
+        self._was_connected = False
+        self._last_connected_time: Optional[datetime] = None
+        self._last_disconnect_time: Optional[datetime] = None
+        self._disconnect_count = 0  # Actual connection drops (state changes)
+        self._disconnect_events: list[dict] = []  # Detailed history (last 20 events)
+        self._current_disconnect_start: Optional[datetime] = None
+        self._last_rssi: Optional[int] = None
+        self._last_proxy: Optional[str] = None
+        self._actual_connection_proxy: Optional[str] = None  # Proxy used for actual BLE connection (not advertisement source)
+        self._actual_connection_rssi: Optional[int] = None   # RSSI at connection time from proxy selection
+        self._available_proxies: list[dict] = []  # Proxies seen at last connection attempt
+        self._last_reconnect_attempt: Optional[datetime] = None  # Cooldown tracking
+        self._forced_reconnect_count = 0  # Track how many times we forced reconnect
+        self._auth_failed_adapters: dict[str, datetime] = {}  # Adapters that failed with AuthenticationFailed
+        self._auth_failed_cooldown = 600  # 10 minutes cooldown for failed adapters
+        self._pair_fail_counts: dict[str, int] = {}  # Consecutive pair() failures per proxy source
+        self._pair_fail_threshold = 3  # Trigger proactive multi-proxy unpair after this many failures
+        self._current_connection_source: Optional[str] = None  # Track source during connection attempt
+        self._vacation_supported: Optional[bool] = None  # Track if device supports vacation characteristic
+        self._unpair_in_progress: bool = False  # Guard against concurrent unpair tasks (double-trigger bug)
+        self._bond_corrupt_cycle_count: int = 0  # Consecutive bond-corrupt → unpair cycles
+        self._bond_corrupt_stopped: bool = False  # Circuit breaker: too many cycles, needs sync button
+        self._bond_corrupt_stopped_at: Optional[datetime] = None
+
+    def _is_in_startup_grace_period(self) -> bool:
+        """Check if we're still in the startup grace period."""
+        return (time.monotonic() - self._startup_time) < STARTUP_GRACE_PERIOD_SECONDS
+
+    def _get_device_identifier(self) -> str:
+        """Get a human-readable device identifier for logging."""
+        if self.device_name:
+            return f"{self.device_name} ({self.mac_address})"
+        return self.mac_address
+
+    def _track_disconnection(self, error_msg: str = "", operation: str = "") -> None:
+        """Track actual disconnection event (connection state change)."""
+        # Only count if we were previously connected (actual state change)
+        if not self._was_connected:
+            return  # Already disconnected, don't double-count
+
+        now = datetime.now()
+        self._was_connected = False
+        self._disconnect_count += 1
+        self._last_disconnect_time = now
+        self._current_disconnect_start = now
+
+        # Capture signal info at time of disconnect
+        signal_info = self.get_ble_signal_info()
+        rssi_at_disconnect = signal_info.get('rssi') if signal_info else self._last_rssi
+        proxy_at_disconnect = signal_info.get('source_name') if signal_info else self._last_proxy
+
+        # Store context for this disconnect
+        self._last_disconnect_error = error_msg[:200] if error_msg else "unknown"
+        self._last_disconnect_operation = operation or "unknown"
+
+        _LOGGER.warning(
+            "[%s] Connection lost #%d during '%s' (RSSI: %s, Proxy: %s, Error: %s)",
+            self._get_device_identifier(),
+            self._disconnect_count,
+            operation or "unknown",
+            rssi_at_disconnect,
+            proxy_at_disconnect,
+            error_msg[:100] if error_msg else "unknown"
+        )
+
+        # Write to diagnostic log
+        _write_ble_diag_log(
+            f"DISCONNECT | {self._get_device_identifier()} | "
+            f"Count: {self._disconnect_count} | Op: {operation or 'unknown'} | "
+            f"RSSI: {rssi_at_disconnect} | Proxy: {proxy_at_disconnect} | "
+            f"Error: {error_msg[:150] if error_msg else 'unknown'}"
+        )
+
+    def _track_reconnection(self) -> None:
+        """Track successful reconnection after a disconnect."""
+        now = datetime.now()
+        downtime_seconds = None
+
+        if self._current_disconnect_start:
+            downtime_seconds = (now - self._current_disconnect_start).total_seconds()
+
+        # Record the disconnect event with full details
+        if self._last_disconnect_time and not self._was_connected:
+            event = {
+                'disconnect_time': self._last_disconnect_time.isoformat(),
+                'reconnect_time': now.isoformat(),
+                'downtime_seconds': round(downtime_seconds, 1) if downtime_seconds else None,
+                'rssi': self._last_rssi,
+                'proxy': self._last_proxy,
+                'operation': getattr(self, '_last_disconnect_operation', 'unknown'),
+                'error': getattr(self, '_last_disconnect_error', 'unknown'),
+            }
+            self._disconnect_events.append(event)
+            # Keep only last 20 events
+            self._disconnect_events = self._disconnect_events[-20:]
+
+            _LOGGER.info(
+                "[%s] Reconnected after %.1f seconds downtime",
+                self._get_device_identifier(),
+                downtime_seconds or 0
+            )
+
+            # Write to diagnostic log
+            _write_ble_diag_log(
+                f"RECONNECT | {self._get_device_identifier()} | "
+                f"Downtime: {(downtime_seconds or 0):.1f}s | "
+                f"Prev RSSI: {self._last_rssi} | Prev Proxy: {self._last_proxy}"
+            )
+
+        self._was_connected = True
+        self._last_connected_time = now
+        self._current_disconnect_start = None
+
+        # Update signal info on successful connection
+        signal_info = self.get_ble_signal_info()
+        if signal_info:
+            self._last_rssi = signal_info.get('rssi')
+            self._last_proxy = signal_info.get('source_name')
+
+    async def check_and_improve_connection(self) -> bool:
+        """Check if current connection has poor signal and better proxy available.
+
+        If current RSSI is below threshold AND a significantly better proxy exists,
+        force disconnect and reconnect through the better proxy.
+
+        Returns:
+            True if reconnection was triggered, False otherwise
+        """
+        # Check cooldown - don't reconnect too frequently
+        now = datetime.now()
+        if self._last_reconnect_attempt:
+            seconds_since_last = (now - self._last_reconnect_attempt).total_seconds()
+            if seconds_since_last < RECONNECT_COOLDOWN_SECONDS:
+                _LOGGER.debug(
+                    "[%s] Skipping connection quality check - cooldown active (%ds remaining)",
+                    self._get_device_identifier(),
+                    int(RECONNECT_COOLDOWN_SECONDS - seconds_since_last)
+                )
+                return False
+
+        # Use actual connection proxy/RSSI, not advertisement source.
+        # _last_proxy/_last_rssi come from async_last_service_info() (advertisement source),
+        # which may differ from the actual connection proxy. For example, bedroom heater may
+        # be connected via bedroom proxy at -50 dBm, but _last_proxy shows gl-s10 at -86 dBm
+        # because gl-s10 was the last scanner to see the advertisement before connection.
+        # _actual_connection_proxy/_actual_connection_rssi are set from _current_connection_source
+        # at the moment connect() succeeds, giving the true connection path.
+        current_proxy = self._actual_connection_proxy or self._last_proxy
+        current_rssi = self._actual_connection_rssi if self._actual_connection_proxy else self._last_rssi
+
+        if current_rssi is None or current_proxy is None:
+            return False
+
+        # Check if current proxy is an excluded one (like hci0)
+        current_is_excluded = any(
+            pattern.lower() in (current_proxy or "").lower()
+            for pattern in EXCLUDED_PROXY_PATTERNS
+        )
+
+        # Only consider reconnecting if current signal is below threshold OR on excluded proxy
+        if current_rssi >= MIN_RSSI_THRESHOLD and not current_is_excluded:
+            _LOGGER.debug(
+                "[%s] Connection quality OK (RSSI: %d dBm via %s)",
+                self._get_device_identifier(), current_rssi, current_proxy
+            )
+            return False
+
+        # Check what alternatives are available
+        device, best_rssi, best_proxy = self._select_best_proxy_device()
+
+        if not device or best_rssi is None:
+            return False
+
+        # Calculate improvement
+        improvement = best_rssi - current_rssi
+
+        _LOGGER.debug(
+            "[%s] Connection quality check: current %d dBm via %s%s, best available %d dBm via %s (improvement: %d dB)",
+            self._get_device_identifier(), current_rssi, current_proxy,
+            " [EXCLUDED]" if current_is_excluded else "",
+            best_rssi, best_proxy, improvement
+        )
+
+        # Decide whether to reconnect:
+        # - If on excluded proxy (hci0), reconnect only if non-excluded proxy has BETTER signal
+        # - Otherwise, require significant improvement
+        should_reconnect = False
+        reason = ""
+
+        # Check if best proxy is also excluded
+        best_is_excluded = any(
+            pattern.lower() in (best_proxy or "").lower()
+            for pattern in EXCLUDED_PROXY_PATTERNS
+        )
+
+        if current_is_excluded and not best_is_excluded and improvement >= 0:
+            # On excluded proxy - switch to preferred proxy only if signal is equal or better
+            # This prevents switching to worse signal and causing AuthenticationFailed loops
+            should_reconnect = True
+            reason = f"escaping excluded proxy {current_proxy} (improvement: {improvement} dB)"
+        # NOTE: Inter-ESP32 proxy roaming (non-excluded → non-excluded) is intentionally
+        # disabled here. Roaming between ESP32 proxies risks BLE bond corruption if the
+        # target proxy has a stale bond from a previous session, causing a bond-corrupt
+        # loop that requires the physical sync button to resolve.
+        # We only roam to escape hci0 (excluded proxy). Stay on any non-excluded proxy
+        # regardless of signal quality — a weak but stable connection beats a roam that
+        # could cause a multi-hour bond-corrupt outage.
+        else:
+            _LOGGER.debug(
+                "[%s] On non-excluded proxy %s (%d dBm) - not roaming to %s (%d dBm, +%d dB) "
+                "to avoid bond corruption risk",
+                self._get_device_identifier(), current_proxy, current_rssi,
+                best_proxy, best_rssi, improvement
+            )
+            return False
+
+        if not should_reconnect:
+            return False
+
+        # We have a reason to reconnect - do it
+        _LOGGER.warning(
+            "[%s] Forcing reconnect (%s): %s (%d dBm) -> %s (%d dBm)",
+            self._get_device_identifier(), reason, current_proxy, current_rssi, best_proxy, best_rssi
+        )
+
+        _write_ble_diag_log(
+            f"FORCE_RECONNECT | {self._get_device_identifier()} | "
+            f"Reason: {reason} | "
+            f"From: {current_proxy} ({current_rssi} dBm) | "
+            f"To: {best_proxy} ({best_rssi} dBm)"
+        )
+
+        # Track this attempt
+        self._last_reconnect_attempt = now
+        self._forced_reconnect_count += 1
+
+        # Disconnect current connection
+        try:
+            if self.client and self.client.is_connected:
+                await self.client.disconnect()
+            self.client = None
+            self._was_connected = False
+
+            # Wait for the heater to start advertising after disconnect, and for
+            # ESP32 proxies to scan and relay the advertisement to HA.
+            # Without this delay, _select_best_proxy_device() only sees the local hci0
+            # adapter (which reconnects instantly), and the proxy migration never happens.
+            # Scan interval is 320ms; allow 3s for at least one scan + ESPHome relay.
+            await asyncio.sleep(3.0)
+
+            # Reconnect (will use smart proxy selection)
+            await self.connect()
+
+            _LOGGER.info(
+                "[%s] Forced reconnect successful - now connected via %s",
+                self._get_device_identifier(), self._last_proxy
+            )
+            return True
+
+        except Exception as e:
+            _LOGGER.error(
+                "[%s] Forced reconnect failed: %s",
+                self._get_device_identifier(), e
+            )
+            _write_ble_diag_log(
+                f"FORCE_RECONNECT_FAILED | {self._get_device_identifier()} | Error: {str(e)[:100]}"
+            )
+            return False
+
+    def get_disconnect_stats(self) -> dict:
+        """Get connection statistics for this device."""
+        now = datetime.now()
+
+        # Calculate current downtime if disconnected
+        current_downtime = None
+        if self._current_disconnect_start and not self._was_connected:
+            current_downtime = round((now - self._current_disconnect_start).total_seconds(), 1)
+
+        # Calculate average downtime from recent events
+        downtimes = [e['downtime_seconds'] for e in self._disconnect_events if e.get('downtime_seconds')]
+        avg_downtime = round(sum(downtimes) / len(downtimes), 1) if downtimes else None
+
+        # Count disconnects in last hour/24h
+        cutoff_1h = now - timedelta(hours=1)
+        cutoff_24h = now - timedelta(hours=24)
+        disconnects_1h = sum(1 for e in self._disconnect_events
+                           if datetime.fromisoformat(e['disconnect_time']) > cutoff_1h)
+        disconnects_24h = sum(1 for e in self._disconnect_events
+                            if datetime.fromisoformat(e['disconnect_time']) > cutoff_24h)
+
+        # Count which operations caused most disconnects (for diagnosis)
+        operation_counts = {}
+        for e in self._disconnect_events:
+            op = e.get('operation', 'unknown')
+            operation_counts[op] = operation_counts.get(op, 0) + 1
+
+        # Get last error details
+        last_error = getattr(self, '_last_disconnect_error', None)
+        last_operation = getattr(self, '_last_disconnect_operation', None)
+
+        return {
+            'connected': self._was_connected,
+            'total_disconnects': self._disconnect_count,
+            'disconnects_last_hour': disconnects_1h,
+            'disconnects_last_24h': disconnects_24h,
+            'last_disconnect': self._last_disconnect_time.isoformat() if self._last_disconnect_time else None,
+            'last_connected': self._last_connected_time.isoformat() if self._last_connected_time else None,
+            'current_downtime_seconds': current_downtime,
+            'avg_downtime_seconds': avg_downtime,
+            'last_rssi': self._actual_connection_rssi if self._actual_connection_proxy else self._last_rssi,
+            'last_proxy': self._actual_connection_proxy or self._last_proxy,
+            'last_error': last_error,
+            'last_operation': last_operation,
+            'operations_causing_disconnects': operation_counts,
+            'recent_events': self._disconnect_events[-5:],  # Last 5 events for attributes
+            'available_proxies': self._available_proxies,  # All proxies seen at last connection
+        }
+
+    def get_ble_signal_info(self) -> dict | None:
+        """Get BLE signal strength and proxy source information."""
+        try:
+            service_info = bluetooth.async_last_service_info(self.hass, self.mac_address)
+            if service_info:
+                # Check if TX power is advertised (helps diagnose weak signal)
+                tx_power = None
+                if service_info.advertisement and service_info.advertisement.tx_power is not None:
+                    tx_power = service_info.advertisement.tx_power
+
+                return {
+                    'rssi': service_info.rssi,
+                    'source_mac': service_info.source,
+                    'source_name': self._resolve_proxy_name(service_info.source),
+                    'tx_power': tx_power,  # Will be None if not advertised
+                }
+            return None
+        except Exception as e:
+            _LOGGER.debug("Error getting BLE signal info for [%s]: %s", self.mac_address, e)
+            return None
+
+    def diagnose_ble_environment(self) -> dict:
+        """Diagnose BLE environment by comparing RSSI of all visible devices.
+
+        Returns dict with:
+        - ensto_devices: RSSI of Ensto thermostats per proxy
+        - other_devices: Sample of other BLE devices with RSSI for comparison
+        - proxies: List of active BLE proxies/scanners
+        """
+        try:
+            result = {
+                'ensto_devices': [],
+                'other_devices': [],
+                'proxies': [],
+                'diagnosis': []
+            }
+
+            # Get all discovered BLE devices
+            all_service_info = bluetooth.async_discovered_service_info(self.hass)
+
+            proxy_devices = {}  # Track devices per proxy
+
+            for info in all_service_info:
+                source_name = self._resolve_proxy_name(info.source)
+                rssi = info.rssi
+                address = info.address
+                name = info.name or "Unknown"
+
+                # Track proxy
+                if source_name not in proxy_devices:
+                    proxy_devices[source_name] = {'ensto': [], 'other': []}
+                    result['proxies'].append(source_name)
+
+                # Check if this is an Ensto device (manufacturer ID 0x2806)
+                is_ensto = False
+                if info.advertisement and info.advertisement.manufacturer_data:
+                    if MANUFACTURER_ID in info.advertisement.manufacturer_data:
+                        is_ensto = True
+
+                device_info = {
+                    'address': address,
+                    'name': name,
+                    'rssi': rssi,
+                    'proxy': source_name,
+                }
+
+                if is_ensto:
+                    proxy_devices[source_name]['ensto'].append(device_info)
+                    result['ensto_devices'].append(device_info)
+                else:
+                    proxy_devices[source_name]['other'].append(device_info)
+
+            # Get top 5 strongest non-Ensto devices for comparison
+            all_other = []
+            for proxy_data in proxy_devices.values():
+                all_other.extend(proxy_data['other'])
+
+            # Sort by RSSI (strongest first) and take top 10
+            all_other.sort(key=lambda x: x['rssi'], reverse=True)
+            result['other_devices'] = all_other[:10]
+
+            # Generate diagnosis
+            if result['ensto_devices'] and result['other_devices']:
+                avg_ensto_rssi = sum(d['rssi'] for d in result['ensto_devices']) / len(result['ensto_devices'])
+                avg_other_rssi = sum(d['rssi'] for d in result['other_devices']) / len(result['other_devices'])
+
+                result['avg_ensto_rssi'] = round(avg_ensto_rssi, 1)
+                result['avg_other_rssi'] = round(avg_other_rssi, 1)
+                rssi_diff = avg_other_rssi - avg_ensto_rssi
+
+                if rssi_diff > 15:
+                    result['diagnosis'].append(
+                        f"Ensto devices are {rssi_diff:.0f} dB weaker than other BLE devices. "
+                        "This suggests Ensto thermostats have low TX power or poor antennas."
+                    )
+                elif rssi_diff > 5:
+                    result['diagnosis'].append(
+                        f"Ensto devices are {rssi_diff:.0f} dB weaker than average. "
+                        "Slightly lower than typical BLE devices."
+                    )
+                else:
+                    result['diagnosis'].append(
+                        "Ensto RSSI is comparable to other BLE devices. "
+                        "Issue may be environmental (interference, obstacles)."
+                    )
+
+                # Check if any Ensto device has very weak signal
+                weak_ensto = [d for d in result['ensto_devices'] if d['rssi'] < -80]
+                if weak_ensto:
+                    result['diagnosis'].append(
+                        f"{len(weak_ensto)} Ensto device(s) have critically weak signal (<-80 dBm). "
+                        "Consider moving proxy closer or checking for interference."
+                    )
+
+            return result
+
+        except Exception as e:
+            _LOGGER.error("Error diagnosing BLE environment: %s", e)
+            return {'error': str(e)}
+
+    def _resolve_proxy_name(self, proxy_mac: str) -> str:
+        """Resolve proxy MAC to friendly name from device registry."""
+        if not proxy_mac:
+            return "Unknown"
+        try:
+            device_registry = dr.async_get(self.hass)
+            for device in device_registry.devices.values():
+                for conn_type, conn_id in device.connections:
+                    if conn_type == 'bluetooth' and conn_id.upper() == proxy_mac.upper():
+                        return device.name or proxy_mac
+            return proxy_mac  # Fallback to MAC if no name found
+        except Exception:
+            return proxy_mac
+
+    def _log_connection_error(self, message: str, *args) -> None:
+        """Log connection error with device identification."""
+        device_id = self._get_device_identifier()
+        prefixed_message = f"[{device_id}] {message}"
+        if self._is_in_startup_grace_period():
+            _LOGGER.debug(f"[Startup] {prefixed_message}", *args)
+        else:
+            _LOGGER.debug(prefixed_message, *args)  # Reduced to debug - tracking handles logging
+
+    def _log_ble_error(self, operation: str, error: Exception) -> None:
+        """Log BLE error with device identification."""
+        device_id = self._get_device_identifier()
+        if self._is_in_startup_grace_period():
+            _LOGGER.debug("[Startup] [%s] BLE error %s: %s", device_id, operation, error)
+        else:
+            _LOGGER.debug("[%s] BLE error %s: %s", device_id, operation, error)  # Reduced to debug
+
+    def _handle_connection_lost(self, error_msg: str = "", operation: str = "") -> None:
+        """Handle connection loss - track and clear client."""
+        if self._was_connected:
+            self._track_disconnection(error_msg, operation)
+        # Auto-unpair on bond corruption to force fresh re-pairing on next connect
+        error_lower = error_msg.lower()
+        if "insufficient authorization" in error_lower or "insufficient authentication" in error_lower:
+            _write_ble_diag_log(
+                f"BOND_CORRUPT | {self.mac_address} | Insufficient authorization detected - scheduling auto-unpair"
+            )
+            # Guard against duplicate tasks: set flag SYNCHRONOUSLY here (before any task runs)
+            # so that multiple rapid calls to _handle_connection_lost (one per pending BLE op)
+            # only create a single unpair task.
+            if not self._unpair_in_progress:
+                self._unpair_in_progress = True
+                self.hass.async_create_task(self._auto_unpair_on_auth_error())
+            else:
+                _write_ble_diag_log(
+                    f"BOND_CORRUPT | {self.mac_address} | Auto-unpair already in progress, skipping duplicate"
+                )
+        self.client = None
+
+    async def _auto_unpair_on_auth_error(self) -> None:
+        """Auto-unpair device when bond corruption is detected.
+
+        Called as an asyncio task scheduled by _handle_connection_lost.
+        The _unpair_in_progress flag is already set by the caller synchronously
+        to prevent duplicate tasks from being created.
+        """
+        device_id = self._get_device_identifier()
+        try:
+            # Wait for BlueZ/ESP32 to fully close the ACL connection before attempting
+            # unpair. Without this delay, RemoveDevice fails with error 22 (EINVAL)
+            # because the connection teardown hasn't completed yet.
+            await asyncio.sleep(5.0)
+            _LOGGER.warning("[%s] Bond corruption detected - auto-unpairing on all proxies", device_id)
+            await self._unpair_on_all_proxies()
+
+            # Increment cycle counter and trip circuit breaker if too many loops
+            self._bond_corrupt_cycle_count += 1
+            _write_ble_diag_log(
+                f"BOND_CORRUPT | {device_id} | "
+                f"Unpair cycle {self._bond_corrupt_cycle_count}/{BOND_CORRUPT_MAX_CYCLES}"
+            )
+            if self._bond_corrupt_cycle_count >= BOND_CORRUPT_MAX_CYCLES:
+                self._bond_corrupt_stopped = True
+                self._bond_corrupt_stopped_at = datetime.now()
+                _write_ble_diag_log(
+                    f"BOND_CORRUPT | {device_id} | "
+                    f"CIRCUIT BREAKER: pausing after {self._bond_corrupt_cycle_count} cycles. "
+                    f"Sync button needed on heater (short press until LED blinks). "
+                    f"Auto-retry in {BOND_CORRUPT_BACKOFF_MINUTES} min.",
+                    level="ERROR"
+                )
+                _LOGGER.error(
+                    "[%s] Bond corruption loop stopped after %d cycles. "
+                    "Press the sync button on the heater (short press until LED blinks). "
+                    "Will auto-retry in %d minutes.",
+                    device_id, self._bond_corrupt_cycle_count, BOND_CORRUPT_BACKOFF_MINUTES
+                )
+                try:
+                    heater_name = self.device_name or self.mac_address
+                    await self.hass.services.async_call(
+                        "persistent_notification",
+                        "create",
+                        {
+                            "message": (
+                                f"**{heater_name}** is stuck in a BLE bond corruption loop and has been paused.\n\n"
+                                f"**Action required:** Press the **sync button** on the heater "
+                                f"(short press until LED blinks) to clear its BLE bond.\n\n"
+                                f"Connection attempts will auto-resume in {BOND_CORRUPT_BACKOFF_MINUTES} minutes, "
+                                f"or restart HA to retry immediately."
+                            ),
+                            "title": f"Ensto heater needs attention: {heater_name}",
+                            "notification_id": f"ensto_bond_{self.mac_address.replace(':', '_')}",
+                        }
+                    )
+                except Exception:
+                    pass
+
+        except Exception as e:
+            _LOGGER.debug("[%s] Auto-unpair failed (will retry on next auth error): %s", device_id, e)
+        finally:
+            self._unpair_in_progress = False
+
+    async def _unpair_on_all_proxies(self) -> None:
+        """Unpair device via every visible proxy to clear stale bonds on all adapters.
+
+        Bond corruption happens when one side has a bond and the other doesn't.
+        After a sync-button press the heater clears its bond, but hci0 and each
+        ESP32 proxy still store the old bond independently.  We must unpair via
+        each proxy separately to clear all of them.
+        """
+        device_id = self._get_device_identifier()
+
+        if not hasattr(bluetooth, 'async_scanner_devices_by_address'):
+            await self.unpair_device()
+            return
+
+        scanner_devices = bluetooth.async_scanner_devices_by_address(
+            self.hass, self.mac_address, connectable=True
+        )
+        if not scanner_devices:
+            _write_ble_diag_log(f"UNPAIR | {device_id} | No proxies visible, skipping all-proxy unpair")
+            return
+
+        unpaired_any = False
+        for scanner_device in scanner_devices:
+            ble_device = scanner_device.ble_device
+            scanner = scanner_device.scanner
+            source_name = scanner.name if scanner.name else scanner.source
+            source = scanner.source
+
+            # Skip excluded proxies (hci0 etc.) — EXCLUDED_PROXY_SKIP already prevents
+            # them from forming bonds, so there is nothing to clear on their side.
+            is_excluded = any(
+                p.lower() in source.lower() or p.lower() in source_name.lower()
+                for p in EXCLUDED_PROXY_PATTERNS
+            )
+            if is_excluded:
+                _write_ble_diag_log(
+                    f"UNPAIR | {device_id} | Skipping excluded proxy {source_name} "
+                    f"(EXCLUDED_PROXY_SKIP prevents bond formation)"
+                )
+                continue
+
+            client = None
+            try:
+                _write_ble_diag_log(f"UNPAIR | {device_id} | Attempting via {source_name}")
+                client = await establish_connection(
+                    BleakClientWithServiceCache, ble_device, self.mac_address
+                )
+                await client.unpair()
+                _write_ble_diag_log(f"UNPAIR | {device_id} | Cleared bond on {source_name}")
+                unpaired_any = True
+            except Exception as e:
+                err_str = str(e)
+                # ESPHome proxy unpair race: the proxy calls esp_ble_remove_bond_device()
+                # and then disconnects. The disconnect notification arrives at bleak-esphome
+                # BEFORE the unpair response, causing this specific error. The bond WAS
+                # cleared — treat it as success.
+                if "BluetoothDeviceUnpairingRes" in err_str or (
+                    "changed connection status" in err_str and "Unpairing" in err_str
+                ):
+                    _write_ble_diag_log(
+                        f"UNPAIR | {device_id} | Cleared bond on {source_name} "
+                        f"(disconnect raced unpair response — bond erased)"
+                    )
+                    unpaired_any = True
+                else:
+                    _write_ble_diag_log(
+                        f"UNPAIR | {device_id} | Failed via {source_name}: {err_str[:100]}"
+                    )
+            finally:
+                if client is not None:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+
+            # Brief pause between proxy unpairs to let adapters settle
+            await asyncio.sleep(2.0)
+
+        if unpaired_any:
+            self.client = None
+            self._was_connected = False
+            self._auth_failed_adapters.clear()
+            _write_ble_diag_log(f"UNPAIR | {device_id} | All-proxy unpair complete")
 
     def get_real_time_coordinator(self):
         if not self.real_time_coordinator:
@@ -101,6 +858,199 @@ class EnstoThermostatManager:
         finally:
             self.client = None
 
+    async def unpair_device(self) -> bool:
+        """Remove BLE bonding/pairing for this device.
+
+        This clears the bonding keys on the HA side, allowing fresh pairing
+        on the next connection. Use this to fix AuthenticationFailed errors
+        caused by mismatched bonding keys between adapters.
+
+        Returns:
+            True if unpair was successful, False otherwise
+        """
+        try:
+            device_id = self._get_device_identifier()
+            _LOGGER.info("[%s] Attempting to unpair device to clear bonding keys", device_id)
+            _write_ble_diag_log(f"UNPAIR | {device_id} | Starting unpair process")
+            # Reset circuit breaker so connection attempts resume after manual unpair
+            self._bond_corrupt_cycle_count = 0
+            self._bond_corrupt_stopped = False
+
+            # Need a connection to unpair
+            if not self.client or not self.client.is_connected:
+                # Try to connect first
+                device = bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+                if not device:
+                    _LOGGER.error("[%s] Cannot unpair - device not found", device_id)
+                    return False
+
+                self.client = await establish_connection(BleakClientWithServiceCache, device, self.mac_address)
+
+            # Call unpair - this disconnects and removes bonding
+            await self.client.unpair()
+            self.client = None
+            self._was_connected = False
+
+            # Clear auth failed tracking - we want fresh attempts
+            self._auth_failed_adapters.clear()
+
+            _LOGGER.info("[%s] Successfully unpaired device - bonding keys cleared", device_id)
+            _write_ble_diag_log(f"UNPAIR | {device_id} | Successfully cleared bonding keys")
+            return True
+
+        except Exception as e:
+            _LOGGER.error("[%s] Failed to unpair device: %s", self._get_device_identifier(), e)
+            _write_ble_diag_log(f"UNPAIR | {self._get_device_identifier()} | Failed: {str(e)[:100]}")
+            return False
+
+    def _select_best_proxy_device(self):
+        """Select the BLE device from the proxy with best RSSI signal.
+
+        Returns:
+            tuple: (device, rssi, source_name) or (None, None, None) if not found
+        """
+        try:
+            # Check if the multi-scanner API is available (HA 2023.4+)
+            if not hasattr(bluetooth, 'async_scanner_devices_by_address'):
+                _write_ble_diag_log(f"PROXY_SELECT | {self.mac_address} | API not available (older HA)")
+                self._available_proxies = []
+                return None, None, None
+
+            # Get all scanner/device pairs that see this address
+            scanner_devices = bluetooth.async_scanner_devices_by_address(
+                self.hass, self.mac_address, connectable=True
+            )
+
+            if not scanner_devices:
+                _write_ble_diag_log(f"PROXY_SELECT | {self.mac_address} | No scanners found device")
+                self._available_proxies = []
+                return None, None, None
+
+            best_device = None
+            best_rssi = -999
+            best_source = None
+            fallback_device = None  # For excluded proxies (hci0 etc.)
+            fallback_rssi = -999
+            fallback_source = None
+            available = []
+
+            for scanner_device in scanner_devices:
+                device = scanner_device.ble_device
+                # Get advertisement data which contains RSSI
+                adv = scanner_device.advertisement
+                rssi = adv.rssi if adv else -100
+                # BluetoothScannerDevice.scanner is a BaseHaScanner with source/name
+                scanner = scanner_device.scanner
+                source = scanner.source
+                source_name = scanner.name if scanner.name else self._resolve_proxy_name(source)
+
+                # Check if this proxy is in the excluded list
+                is_excluded = any(
+                    pattern.lower() in source.lower() or pattern.lower() in source_name.lower()
+                    for pattern in EXCLUDED_PROXY_PATTERNS
+                )
+
+                # Check if this adapter recently failed with AuthenticationFailed.
+                # NOTE: _auth_failed_adapters is keyed by source_name (friendly name,
+                # e.g. "gl-s10-14a9f4 (88:57:21:14:A9:F6)") because _current_connection_source
+                # stores source_name. Use source_name here for consistent lookup.
+                auth_failed_recently = False
+                if source_name in self._auth_failed_adapters:
+                    failed_time = self._auth_failed_adapters[source_name]
+                    if (datetime.now() - failed_time).total_seconds() < self._auth_failed_cooldown:
+                        auth_failed_recently = True
+                    else:
+                        # Cooldown expired, remove from failed list
+                        del self._auth_failed_adapters[source_name]
+
+                # Track all available options for diagnostics
+                available.append({
+                    'proxy': source_name,
+                    'rssi': rssi,
+                    'selected': False,
+                    'excluded': is_excluded,
+                    'auth_failed': auth_failed_recently
+                })
+
+                if auth_failed_recently:
+                    _LOGGER.debug(
+                        "[%s] Proxy option: %s (RSSI: %d dBm) [AUTH_FAILED - skipping]",
+                        self.mac_address, source_name, rssi
+                    )
+                    # Skip this adapter entirely - it recently failed with AuthenticationFailed
+                    continue
+                elif is_excluded:
+                    _LOGGER.debug(
+                        "[%s] Proxy option: %s (RSSI: %d dBm) [EXCLUDED - fallback only]",
+                        self.mac_address, source_name, rssi
+                    )
+                    # Track as fallback
+                    if rssi > fallback_rssi:
+                        fallback_rssi = rssi
+                        fallback_device = device
+                        fallback_source = source_name
+                else:
+                    _LOGGER.debug(
+                        "[%s] Proxy option: %s (RSSI: %d dBm)",
+                        self.mac_address, source_name, rssi
+                    )
+                    if rssi > best_rssi:
+                        best_rssi = rssi
+                        best_device = device
+                        best_source = source_name
+
+            # If no preferred proxy found, consider fallback (excluded proxy)
+            if not best_device and fallback_device:
+                if BLOCK_EXCLUDED_PROXIES_COMPLETELY:
+                    # Never use excluded proxies - wait for ESP32 proxies to become available
+                    _LOGGER.warning(
+                        "[%s] No preferred proxy available. Excluded proxies blocked (BLOCK_EXCLUDED_PROXIES_COMPLETELY=True). "
+                        "Waiting for ESP32 proxy. Fallback would be: %s (RSSI: %d dBm)",
+                        self.mac_address, fallback_source, fallback_rssi
+                    )
+                    _write_ble_diag_log(
+                        f"PROXY_BLOCKED | {self.mac_address} | "
+                        f"Excluded proxy {fallback_source} blocked, waiting for ESP32 proxy"
+                    )
+                    # Don't use fallback - return None to wait
+                else:
+                    _LOGGER.warning(
+                        "[%s] No preferred proxy available, using excluded fallback: %s (RSSI: %d dBm)",
+                        self.mac_address, fallback_source, fallback_rssi
+                    )
+                    best_device = fallback_device
+                    best_rssi = fallback_rssi
+                    best_source = fallback_source
+
+            # Mark the selected one
+            for p in available:
+                if p['proxy'] == best_source:
+                    p['selected'] = True
+
+            # Sort by RSSI (best first) for readable diagnostics
+            self._available_proxies = sorted(available, key=lambda x: x['rssi'], reverse=True)
+
+            if best_device:
+                _LOGGER.info(
+                    "[%s] Selected best proxy: %s (RSSI: %d dBm) from %d available",
+                    self.mac_address, best_source, best_rssi, len(available)
+                )
+
+                # Write to diagnostic log with all proxy options
+                proxy_list = ", ".join([f"{p['proxy']}:{p['rssi']}dBm" for p in self._available_proxies])
+                _write_ble_diag_log(
+                    f"PROXY_SELECT | {self.mac_address} | "
+                    f"Selected: {best_source} ({best_rssi} dBm) | "
+                    f"All options: [{proxy_list}]"
+                )
+
+            return best_device, best_rssi, best_source
+
+        except Exception as e:
+            _write_ble_diag_log(f"PROXY_SELECT | {self.mac_address} | ERROR: {str(e)[:100]}", "ERROR")
+            self._available_proxies = []
+            return None, None, None
+
     async def connect(self) -> None:
         """Establish connection to the device."""
         if await self._connect_lock.acquire():
@@ -109,8 +1059,36 @@ class EnstoThermostatManager:
                     return
 
                 _LOGGER.debug("Finding device %s", self.mac_address)
-                device = bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+
+                # Try smart proxy selection first (pick best RSSI)
+                device, rssi, source = self._select_best_proxy_device()
+
+                if device:
+                    # Track the source we're attempting to connect through
+                    self._current_connection_source = source
+
+                    if rssi < MIN_RSSI_THRESHOLD:
+                        _LOGGER.warning(
+                            "[%s] Weak signal! Best available proxy %s has RSSI %d dBm (threshold: %d dBm). "
+                            "Connection may be unstable.",
+                            self.mac_address, source, rssi, MIN_RSSI_THRESHOLD
+                        )
+                        _write_ble_diag_log(
+                            f"WEAK_SIGNAL | {self.mac_address} | "
+                            f"Best proxy {source} has RSSI {rssi} dBm (threshold: {MIN_RSSI_THRESHOLD} dBm)"
+                        )
+                    else:
+                        _LOGGER.info(
+                            "[%s] Connecting via %s (RSSI: %d dBm)",
+                            self.mac_address, source, rssi
+                        )
+                else:
+                    # Fallback to default method if smart selection fails
+                    _write_ble_diag_log(f"PROXY_SELECT | {self.mac_address} | Using default (no device from smart selection)")
+                    device = bluetooth.async_ble_device_from_address(self.hass, self.mac_address)
+
                 if not device:
+                    self._log_connection_error("Device %s not found (BLE not discovered yet)", self.mac_address)
                     raise Exception(f"Device {self.mac_address} not found")
 
                 # Use bleak-retry-connector
@@ -118,10 +1096,181 @@ class EnstoThermostatManager:
                 self.client = await establish_connection(BleakClientWithServiceCache, device, self.mac_address)
                 _LOGGER.debug("Device [%s]: connection established", self.mac_address)
 
+                # If connected via excluded proxy (e.g., hci0 local adapter), skip pair() entirely.
+                # Calling pair() via hci0 creates a BLE bond on hci0 AND the heater.
+                # That heater bond then mismatches any future connection via an ESP32 proxy,
+                # causing repeated "Insufficient authorization" (BOND_CORRUPT) failures.
+                # Instead, disconnect immediately so the heater resumes advertising and the
+                # ESP32 proxy can claim the connection and pair cleanly.
+                if source and any(p.lower() in source.lower() for p in EXCLUDED_PROXY_PATTERNS):
+                    _write_ble_diag_log(
+                        f"EXCLUDED_PROXY_SKIP | {self.mac_address} | "
+                        f"Skipping pair/reads via excluded proxy {source} - "
+                        f"disconnecting to let ESP32 proxy connect"
+                    )
+                    _LOGGER.info(
+                        "[%s] Connected via excluded proxy %s - skipping pair/reads and "
+                        "disconnecting immediately so ESP32 proxy can bond",
+                        self.mac_address, source
+                    )
+                    try:
+                        await self.client.disconnect()
+                    except Exception:
+                        pass
+                    self.client = None
+                    raise Exception(
+                        f"Excluded proxy {source} skipped (no pair/reads) - "
+                        f"waiting for ESP32 proxy"
+                    )
+
                 # always pair to set encryption
                 _LOGGER.debug("Pairing with device %s", self.mac_address)
-                await self.client.pair()
-                _LOGGER.debug("Paired device %s", self.mac_address)
+                try:
+                    await self.client.pair()
+                    _LOGGER.debug("Paired device %s", self.mac_address)
+                    # Reset consecutive pair() failure count for this proxy on success
+                    if self._current_connection_source:
+                        self._pair_fail_counts.pop(self._current_connection_source, None)
+                    # Reset bond-corrupt circuit breaker — pairing succeeded, heater bond is clean
+                    if self._bond_corrupt_cycle_count > 0 or self._bond_corrupt_stopped:
+                        self._bond_corrupt_cycle_count = 0
+                        self._bond_corrupt_stopped = False
+                        _write_ble_diag_log(
+                            f"BOND_CORRUPT | {self.mac_address} | Circuit breaker reset — pair() succeeded"
+                        )
+                        # Dismiss the persistent notification if it was shown
+                        try:
+                            self.hass.async_create_task(
+                                self.hass.services.async_call(
+                                    "persistent_notification",
+                                    "dismiss",
+                                    {"notification_id": f"ensto_bond_{self.mac_address.replace(':', '_')}"},
+                                )
+                            )
+                        except Exception:
+                            pass
+                except Exception as pair_error:
+                    # pair() failed (bond corruption or not in pairing mode).
+                    # Try writing the stored Factory Reset ID directly — this is an
+                    # app-level password that MAY work without a valid BLE bond.
+                    # The ESPHome reference calls esp_ble_set_encryption() and then writes
+                    # the Factory Reset ID — but encryption is async so the write might
+                    # proceed on an unencrypted link. We test this here to find out.
+                    # Track consecutive pair() failures per proxy — bond mismatch indicator.
+                    # After N failures on the same proxy, trigger multi-proxy unpair
+                    # proactively (before reads fail with Insufficient Authorization).
+                    src = self._current_connection_source or "unknown"
+                    self._pair_fail_counts[src] = self._pair_fail_counts.get(src, 0) + 1
+                    fail_count = self._pair_fail_counts[src]
+                    _write_ble_diag_log(
+                        f"PAIR_FAIL | {self.mac_address} | Source: {src} | "
+                        f"Consecutive failures: {fail_count}/{self._pair_fail_threshold}"
+                    )
+                    if fail_count >= self._pair_fail_threshold and not self._unpair_in_progress:
+                        _write_ble_diag_log(
+                            f"BOND_CORRUPT | {self.mac_address} | "
+                            f"pair() failed {fail_count}x on {src} - triggering proactive multi-proxy unpair"
+                        )
+                        self._pair_fail_counts.pop(src, None)  # Reset before unpair
+                        self._unpair_in_progress = True
+                        self.hass.async_create_task(self._auto_unpair_on_auth_error())
+
+                    fallback_id = await self.read_device_info()
+                    if fallback_id is not None:
+                        _LOGGER.warning(
+                            "[%s] BLE pair() failed (%s) - attempting Factory Reset ID auth",
+                            self.mac_address, str(pair_error)[:80]
+                        )
+                        factory_reset_auth_ok = False
+                        last_id_err = None
+
+                        # Attempt A: Try IMMEDIATELY on current connection.
+                        # Right after pair() timeout the ACL link may still be alive.
+                        # If the characteristic allows unencrypted writes, this succeeds.
+                        # The exact error here tells us whether encryption is required.
+                        if self.client and self.client.is_connected:
+                            try:
+                                await self.write_factory_reset_id(fallback_id)
+                                factory_reset_auth_ok = True
+                                _LOGGER.info(
+                                    "[%s] Factory Reset ID auth succeeded on post-pair() connection",
+                                    self.mac_address
+                                )
+                                _write_ble_diag_log(
+                                    f"FACTORY_RESET_AUTH | {self.mac_address} | "
+                                    f"Recovered on immediate write after pair() failure: {str(pair_error)[:60]}"
+                                )
+                            except Exception as id_err:
+                                last_id_err = id_err
+                                _write_ble_diag_log(
+                                    f"FACTORY_RESET_IMMEDIATE | {self.mac_address} | "
+                                    f"Immediate write failed ({str(id_err)[:100]}) - "
+                                    f"will try reconnect"
+                                )
+
+                        if not factory_reset_auth_ok:
+                            # Attempt B: If ACL dropped after pair() failure, reconnect
+                            # (without calling pair()) and try the write again.
+                            if not (self.client and self.client.is_connected):
+                                try:
+                                    reconnect_device, _, _ = self._select_best_proxy_device()
+                                    if reconnect_device:
+                                        self.client = await establish_connection(
+                                            BleakClientWithServiceCache, reconnect_device, self.mac_address
+                                        )
+                                        _LOGGER.debug(
+                                            "[%s] Re-connected for Factory Reset ID fallback attempt",
+                                            self.mac_address
+                                        )
+                                except Exception as reconnect_err:
+                                    _LOGGER.debug(
+                                        "[%s] Reconnect for Factory Reset ID fallback failed: %s",
+                                        self.mac_address, str(reconnect_err)[:60]
+                                    )
+                                    self.client = None
+                            # Give BLE stack time to settle
+                            await asyncio.sleep(1.5)
+                            for attempt in range(3):
+                                if not (self.client and self.client.is_connected):
+                                    _LOGGER.debug(
+                                        "[%s] Factory Reset ID auth aborted - no connection (attempt %d)",
+                                        self.mac_address, attempt + 1
+                                    )
+                                    break
+                                try:
+                                    await self.write_factory_reset_id(fallback_id)
+                                    _LOGGER.info(
+                                        "[%s] Factory Reset ID auth succeeded (attempt %d) - recovered without sync button",
+                                        self.mac_address, attempt + 1
+                                    )
+                                    _write_ble_diag_log(
+                                        f"FACTORY_RESET_AUTH | {self.mac_address} | "
+                                        f"Recovered without sync button (attempt {attempt + 1}) "
+                                        f"after pair() failure: {str(pair_error)[:60]}"
+                                    )
+                                    factory_reset_auth_ok = True
+                                    last_id_err = None
+                                    break  # Success!
+                                except Exception as id_err:
+                                    last_id_err = id_err
+                                    _LOGGER.debug(
+                                        "[%s] Factory Reset ID auth attempt %d failed: %s",
+                                        self.mac_address, attempt + 1, str(id_err)[:80]
+                                    )
+                                    if attempt < 2:
+                                        await asyncio.sleep(2.0)
+
+                        if not factory_reset_auth_ok:
+                            # Fallback didn't succeed — either write failed or connection dropped.
+                            # Raise original pair error so setup enters degraded mode.
+                            if last_id_err is not None:
+                                _LOGGER.warning(
+                                    "[%s] Factory Reset ID auth failed (%s) - sync button required",
+                                    self.mac_address, str(last_id_err)[:100]
+                                )
+                            raise pair_error
+                    else:
+                        raise
 
                 # Check storage first
                 stored_id = await self.read_device_info()
@@ -149,11 +1298,63 @@ class EnstoThermostatManager:
                 # Read and store model number and device name after successful connection
                 self.model_number = await self.read_model_number()
                 self.device_name = await self.read_device_name()
-                
+
+                # Track successful connection/reconnection
+                self._track_reconnection()
+
+                # Full connection succeeded — reset pair() failure count for this proxy
+                if self._current_connection_source:
+                    self._pair_fail_counts.pop(self._current_connection_source, None)
+
+                # Clear auth_failed tracking for this source since it worked
+                if self._current_connection_source and self._current_connection_source in self._auth_failed_adapters:
+                    del self._auth_failed_adapters[self._current_connection_source]
+
+                # Save actual connection proxy before clearing (for accurate sensor reporting)
+                if self._current_connection_source:
+                    self._actual_connection_proxy = self._current_connection_source
+                    self._actual_connection_rssi = rssi
+                    _write_ble_diag_log(
+                        f"CONNECTED | {self.mac_address} | "
+                        f"Actual proxy: {self._actual_connection_proxy} ({self._actual_connection_rssi} dBm)"
+                    )
+                self._current_connection_source = None
+
                 _LOGGER.info("Successfully verified Factory Reset ID and read model number")
 
             except Exception as e:
-                _LOGGER.error("Failed to connect: %s", str(e))
+                error_str = str(e)
+                self._log_connection_error("Failed to connect: %s", error_str)
+
+                # Track AuthenticationFailed errors per adapter
+                if "AuthenticationFailed" in error_str or "Authentication Failed" in error_str:
+                    failed_source = self._current_connection_source
+                    if failed_source:
+                        self._auth_failed_adapters[failed_source] = datetime.now()
+                        _write_ble_diag_log(
+                            f"AUTH_FAILED | {self.mac_address} | Source: {failed_source} | "
+                            f"Will avoid this adapter for {self._auth_failed_cooldown}s"
+                        )
+                        # Press the proxy's NVS bond erase button so the stale bond
+                        # is gone before the cooldown expires and we retry via this proxy
+                        for pattern, entity_id in PROXY_NVS_ERASE_BUTTONS.items():
+                            if pattern.lower() in failed_source.lower():
+                                _write_ble_diag_log(
+                                    f"AUTH_FAILED | {self.mac_address} | "
+                                    f"Erasing NVS bonds on {failed_source} via {entity_id}"
+                                )
+                                try:
+                                    self.hass.async_create_task(
+                                        self.hass.services.async_call(
+                                            "button", "press",
+                                            {"entity_id": entity_id},
+                                        )
+                                    )
+                                except Exception:
+                                    pass
+                                break
+
+                self._current_connection_source = None
                 self.client = None
                 raise
             finally:
@@ -162,9 +1363,31 @@ class EnstoThermostatManager:
             raise Exception("Already connecting")
 
     async def ensure_connection(self) -> None:
-        """Ensure that we have a connection to the device."""
+        """Ensure that we have a connection to the device.
+
+        Also checks connection quality and reconnects through better proxy if available.
+        """
+        # Don't reconnect while an auto-unpair is in progress — it controls self.client
+        if self._unpair_in_progress:
+            return
+        # Circuit breaker: if bond-corrupt loop was detected, stop hammering the heater
+        if self._bond_corrupt_stopped:
+            now = datetime.now()
+            elapsed_min = (now - self._bond_corrupt_stopped_at).total_seconds() / 60
+            if elapsed_min < BOND_CORRUPT_BACKOFF_MINUTES:
+                return  # Silent — don't spam the log every 2 minutes
+            # Backoff expired — reset and give one more try
+            self._bond_corrupt_stopped = False
+            self._bond_corrupt_cycle_count = 0
+            _write_ble_diag_log(
+                f"BOND_CORRUPT | {self._get_device_identifier()} | "
+                f"Circuit breaker backoff expired — resuming connection attempts"
+            )
         if not self.client or not self.client.is_connected:
             await self.connect()
+        else:
+            # Already connected - check if we should reconnect through better proxy
+            await self.check_and_improve_connection()
 
     async def write_device_info(self, device_address: str, factory_reset_id: int) -> None:
         """Write device info to Home Assistant storage."""
@@ -217,7 +1440,7 @@ class EnstoThermostatManager:
             factory_reset_id = int.from_bytes(data[:4], byteorder="little")
             return factory_reset_id
         except Exception as e:
-            raise Exception("Failed to read factory reset ID: %s", e)
+            raise Exception(f"Failed to read factory reset ID: {e}")
 
     async def write_factory_reset_id(self, factory_reset_id: int) -> None:
         """Write the Factory Reset ID to the BLE device."""
@@ -225,7 +1448,33 @@ class EnstoThermostatManager:
             id_bytes = factory_reset_id.to_bytes(4, byteorder="little")
             await self.client.write_gatt_char(FACTORY_RESET_ID_UUID, id_bytes)
         except Exception as e:
-            raise Exception("Failed to write factory reset ID: %s", e)
+            raise Exception(f"Failed to write factory reset ID: {e}")
+
+    def is_in_pairing_mode(self) -> bool:
+        """Check if this heater is currently advertising PAIRINGFLAG=1.
+
+        The Ensto heater sets PAIRINGFLAG=1 in its BLE advertisement manufacturer
+        data when the sync button is pressed. This can be detected without connecting,
+        using HA's cached BLE advertisement data.
+
+        Returns:
+            True if heater is in pairing mode (sync button was pressed recently)
+        """
+        try:
+            service_info = bluetooth.async_last_service_info(self.hass, self.mac_address)
+            if not service_info:
+                return False
+            mfr_data = service_info.advertisement.manufacturer_data if service_info.advertisement else None
+            if not mfr_data:
+                return False
+            raw = mfr_data.get(MANUFACTURER_ID)
+            if not raw:
+                return False
+            fields = raw.decode('ascii', errors='ignore').split(';')
+            return len(fields) >= 2 and fields[1] == "1"
+        except Exception as e:
+            _LOGGER.debug("[%s] Error checking pairing mode: %s", self.mac_address, e)
+            return False
 
     async def read_split_characteristic(self, characteristic_uuid: str) -> bytes:
         """
@@ -267,9 +1516,8 @@ class EnstoThermostatManager:
             return bytes(combined_data).rstrip(b'\x00')
             
         except BleakError as e:
-            _LOGGER.error("Error reading characteristic: %s", e)
-            # Connection might be dead, clear it
-            self.client = None
+            self._log_ble_error("reading characteristic", e)
+            self._handle_connection_lost(str(e), "reading characteristic")
             raise
 
     def parse_real_time_indication(self, data: bytes) -> dict:
@@ -373,7 +1621,7 @@ class EnstoThermostatManager:
             
         except BleakError as e:
             _LOGGER.error("BLE error reading model number: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
             
         except Exception as e:
@@ -398,7 +1646,7 @@ class EnstoThermostatManager:
         """Read boost configuration from device."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -431,19 +1679,19 @@ class EnstoThermostatManager:
             }
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading boost config: %s", e)
-            self.client = None
+            self._log_ble_error("reading boost config", e)
+            self._handle_connection_lost(str(e), "reading boost config")
             return None
-            
+
         except Exception as e:
-            _LOGGER.error("Failed to read boost config: %s", e)
+            self._log_connection_error("Failed to read boost config: %s", e)
             return None
 
     async def write_boost(self, enabled: bool, offset_degrees: float, offset_percentage: int, duration_minutes: int) -> bool:
         """Write boost configuration to device."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
 
             # Validate input values
@@ -481,7 +1729,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing boost config: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
             
         except Exception as e:
@@ -492,7 +1740,7 @@ class EnstoThermostatManager:
         """Read heating mode configuration from device."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -508,19 +1756,19 @@ class EnstoThermostatManager:
             }
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading heating mode: %s", e)
-            self.client = None
+            self._log_ble_error("reading heating mode", e)
+            self._handle_connection_lost(str(e), "reading heating mode")
             return None
-        
+
         except Exception as e:
-            _LOGGER.error("Failed to read heating mode: %s", e)
+            self._log_connection_error("Failed to read heating mode: %s", e)
             return None
 
     async def write_heating_mode(self, mode: int) -> bool:
         """Write heating mode configuration to device."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
 
             # Validate input mode
@@ -540,7 +1788,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing heating mode: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -551,7 +1799,7 @@ class EnstoThermostatManager:
         """Read adaptive temperature control setting from device."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -565,19 +1813,19 @@ class EnstoThermostatManager:
             }
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading adaptive temperature control: %s", e)
-            self.client = None
+            self._log_ble_error("reading adaptive temperature control", e)
+            self._handle_connection_lost(str(e), "reading adaptive temperature control")
             return None
-        
+
         except Exception as e:
-            _LOGGER.error("Failed to read adaptive temperature control: %s", e)
+            self._log_connection_error("Failed to read adaptive temperature control: %s", e)
             return None
 
     async def write_adaptive_temp_control(self, enabled: bool) -> bool:
         """Write adaptive temperature control setting to device."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
 
             # Create single byte data
@@ -589,7 +1837,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing adaptive temperature control: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -623,7 +1871,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading device name: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -683,8 +1931,7 @@ class EnstoThermostatManager:
             
         except BleakError as e:
             _LOGGER.error("Error writing characteristic: %s", e)
-            # Connection might be dead, clear it
-            self.client = None
+            self._handle_connection_lost(str(e))
             raise
 
     async def read_date_and_time(self) -> dict:
@@ -702,7 +1949,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -732,7 +1979,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading date and time from device: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -763,7 +2010,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
 
             # Validate input values
@@ -817,7 +2064,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing UTC time to device: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -837,7 +2084,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -860,12 +2107,12 @@ class EnstoThermostatManager:
             }
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading daylight saving config: %s", e)
-            self.client = None
+            self._log_ble_error("reading daylight saving config", e)
+            self._handle_connection_lost(str(e), "reading daylight saving config")
             return None
-        
+
         except Exception as e:
-            _LOGGER.error("Failed to read daylight saving config: %s", e)
+            self._log_connection_error("Failed to read daylight saving config: %s", e)
             return None
 
     async def write_daylight_saving(
@@ -894,7 +2141,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
 
             data = bytearray(8)
@@ -921,7 +2168,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing daylight saving config: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -949,7 +2196,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading floor limits: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -1002,7 +2249,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing floor limits: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -1013,7 +2260,7 @@ class EnstoThermostatManager:
         """Read room sensor calibration value."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
                 
             data = await self.client.read_gatt_char(CALIBRATION_VALUE_FOR_ROOM_TEMPERATURE_UUID)
@@ -1025,19 +2272,19 @@ class EnstoThermostatManager:
             }
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading room sensor calibration: %s", e)
-            self.client = None
+            self._log_ble_error("reading room sensor calibration", e)
+            self._handle_connection_lost(str(e), "reading room sensor calibration")
             return None
-        
+
         except Exception as e:
-            _LOGGER.error("Failed to read room sensor calibration: %s", e)
+            self._log_connection_error("Failed to read room sensor calibration: %s", e)
             return None
 
     async def write_room_sensor_calibration(self, value: float) -> bool:
         """Write room sensor calibration value."""
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
                 
             if not (-5.0 <= value <= 5.0):
@@ -1056,7 +2303,7 @@ class EnstoThermostatManager:
                 
         except BleakError as e:
             _LOGGER.error("BLE error writing room sensor calibration: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -1074,7 +2321,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading software revision: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -1092,7 +2339,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading hardware revision: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
 
         except Exception as e:
@@ -1109,7 +2356,7 @@ class EnstoThermostatManager:
 
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -1122,12 +2369,12 @@ class EnstoThermostatManager:
             }
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading custom heating power value: %s", e)
-            self.client = None
+            self._log_ble_error("reading custom heating power value", e)
+            self._handle_connection_lost(str(e), "reading custom heating power value")
             return None
 
         except Exception as e:
-            _LOGGER.error("Failed to read custom heating power value: %s", e)
+            self._log_connection_error("Failed to read custom heating power value: %s", e)
             return None
 
     async def write_heating_power(self, value: int) -> bool:
@@ -1146,7 +2393,7 @@ class EnstoThermostatManager:
 
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
                 
             data = value.to_bytes(2, byteorder='little')
@@ -1157,7 +2404,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing custom heating power value: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
 
         except Exception as e:
@@ -1174,7 +2421,7 @@ class EnstoThermostatManager:
             
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -1188,7 +2435,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading custom floor area value: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
 
         except Exception as e:
@@ -1214,7 +2461,7 @@ class EnstoThermostatManager:
 
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
                 
             data = value.to_bytes(2, byteorder='little')
@@ -1225,7 +2472,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing custom floor area value: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         
         except Exception as e:
@@ -1253,7 +2500,7 @@ class EnstoThermostatManager:
 
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read raw data from device
@@ -1274,12 +2521,12 @@ class EnstoThermostatManager:
             }
         
         except BleakError as e:
-            _LOGGER.error("BLE error reading energy unit configuratio: %s", e)
-            self.client = None
+            self._log_ble_error("reading energy unit configuration", e)
+            self._handle_connection_lost(str(e), "reading energy unit configuration")
             return None
 
         except Exception as e:
-            _LOGGER.error("Failed to read energy unit configuration: %s", e)
+            self._log_connection_error("Failed to read energy unit configuration: %s", e)
             return None
 
     async def write_energy_unit(self, currency: int, price: float) -> bool:
@@ -1287,7 +2534,7 @@ class EnstoThermostatManager:
 
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
             
             if not (0 <= price <= 655.35):
@@ -1315,7 +2562,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing energy unit configuration: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
 
         except Exception as e:
@@ -1376,7 +2623,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading power consumption: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
 
         except Exception as e:
@@ -1507,19 +2754,32 @@ class EnstoThermostatManager:
             return result
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading monitoring data: %s", e)
-            self.client = None
+            self._log_ble_error("reading monitoring data", e)
+            self._handle_connection_lost(str(e), "reading monitoring data")
             return None
         
         except Exception as e:
             _LOGGER.error("Error reading monitoring data: %s", e)
             return None
 
-    async def read_vacation_time(self) -> Optional[dict]:
-        """Read vacation time configuration from device."""
+    async def read_vacation_time(self, force: bool = False) -> Optional[dict]:
+        """Read vacation time configuration from device.
+
+        Args:
+            force: If True, attempt read even if device previously reported unsupported.
+                   Use this when user explicitly enables vacation mode.
+        """
+        # Skip if we already know this device doesn't support vacation
+        if self._vacation_supported is False and not force:
+            _LOGGER.debug(
+                "[%s] Skipping vacation read - characteristic not supported on this device",
+                self._get_device_identifier()
+            )
+            return None
+
         try:
             data = await self.client.read_gatt_char(VACATION_TIME_UUID)
-            
+
             if not data or len(data) < 15:
                 _LOGGER.error("Invalid vacation time data length")
                 return None
@@ -1530,19 +2790,19 @@ class EnstoThermostatManager:
             from_day = data[2]
             from_hour = data[3]
             from_minute = data[4]
-            
+
             # Create wall clock time as naive datetime
             time_from_naive = datetime(from_year, from_month, from_day, from_hour, from_minute)
             # Assume it's local time and convert to UTC for Home Assistant
             time_from = dt_util.as_utc(dt_util.as_local(time_from_naive))
-            
+
             # Parse time to wall clock time
             to_year = 2000 + data[5]
             to_month = data[6]
             to_day = data[7]
             to_hour = data[8]
             to_minute = data[9]
-            
+
             # Create wall clock time as naive datetime
             time_to_naive = datetime(to_year, to_month, to_day, to_hour, to_minute)
             # Assume it's local time and convert to UTC for Home Assistant
@@ -1551,12 +2811,15 @@ class EnstoThermostatManager:
             # Parse temperature offset
             offset_temp_raw = int.from_bytes(data[10:12], byteorder='little', signed=True)
             offset_temperature = offset_temp_raw / 100
-            
+
             # Parse remaining fields
             # Convert percentage offset byte to signed int (range -128 to 127)
             offset_percentage = int.from_bytes([data[12]], byteorder='little', signed=True)
             enabled = bool(data[13])
             active = bool(data[14])
+
+            # Successfully read - mark as supported
+            self._vacation_supported = True
 
             return {
                 'time_from': time_from,
@@ -1569,12 +2832,25 @@ class EnstoThermostatManager:
             }
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading vacation time: %s", e)
-            self.client = None
+            error_str = str(e)
+            # "Characteristic not found" is NOT a connection loss - it means
+            # the service cache is stale or this device doesn't support vacation.
+            # Don't trigger disconnect tracking for this.
+            if "not found" in error_str.lower():
+                # Mark as unsupported to skip future reads
+                self._vacation_supported = False
+                _LOGGER.debug(
+                    "[%s] Vacation characteristic not supported - disabling future reads",
+                    self._get_device_identifier()
+                )
+                return None
+            # Other BleakErrors indicate actual connection issues
+            self._log_ble_error("reading vacation time", e)
+            self._handle_connection_lost(str(e), "reading vacation time")
             return None
 
         except Exception as e:
-            _LOGGER.error("Error reading vacation time: %s", e)
+            self._log_connection_error("Error reading vacation time: %s", e)
             return None
 
     async def write_vacation_time(
@@ -1653,7 +2929,7 @@ class EnstoThermostatManager:
 
        except BleakError as e:
            _LOGGER.error("BLE error writing vacation time: %s", e)
-           self.client = None
+           self._handle_connection_lost(str(e))
            return None
 
        except Exception as e:
@@ -1668,7 +2944,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
 
             # Read single byte from device
@@ -1678,11 +2954,11 @@ class EnstoThermostatManager:
             return {'enabled': enabled}
 
         except BleakError as e:
-            _LOGGER.error("BLE error reading calendar mode: %s", e)
-            self.client = None
+            self._log_ble_error("reading calendar mode", e)
+            self._handle_connection_lost(str(e), "reading calendar mode")
             return None
         except Exception as e:
-            _LOGGER.error("Failed to read calendar mode: %s", e)
+            self._log_connection_error("Failed to read calendar mode: %s", e)
             return None
 
     async def write_calendar_mode(self, enabled: bool) -> bool:
@@ -1696,7 +2972,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
 
             # Create single byte data
@@ -1711,7 +2987,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing calendar mode: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return False
         except Exception as e:
             _LOGGER.error("Failed to write calendar mode: %s", e)
@@ -1728,7 +3004,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return None
                 
             if not (1 <= day <= 7):
@@ -1795,7 +3071,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error reading calendar day: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return None
         except Exception as e:
             _LOGGER.error("Failed to read calendar day: %s", e)
@@ -1815,7 +3091,7 @@ class EnstoThermostatManager:
         """
         try:
             if not self.client or not self.client.is_connected:
-                _LOGGER.error("Device not connected.")
+                self._log_connection_error("Device not connected.")
                 return False
                 
             if not (1 <= day <= 7):
@@ -1876,7 +3152,7 @@ class EnstoThermostatManager:
 
         except BleakError as e:
             _LOGGER.error("BLE error writing calendar day: %s", e)
-            self.client = None
+            self._handle_connection_lost(str(e))
             return False
         except Exception as e:
             _LOGGER.error("Failed to write calendar day: %s", e)

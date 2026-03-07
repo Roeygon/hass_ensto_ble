@@ -13,10 +13,12 @@ from .const import (
     FLOOR_SENSOR_CONFIG, MODE_MAP, SUPPORTED_MODES_ECO16, SUPPORTED_MODES_ELTE6,
     EXTERNAL_CONTROL_MODES,
 )
+from .ensto_thermostat_manager import _BLEDiagLogger
 
 from . import EnstoConfigEntry
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 # Reverse mapping for easy lookup
 FLOOR_SENSOR_TYPES = {v['sensor_type']: k for k, v in FLOOR_SENSOR_CONFIG.items()}

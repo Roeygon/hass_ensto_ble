@@ -55,3 +55,34 @@ set_calendar_day:
       required: true
       selector:
         object:
+
+diagnose_ble:
+  name: Diagnose BLE Environment
+  description: Compare RSSI of Ensto devices vs other BLE devices to diagnose signal issues. Results appear as a persistent notification.
+
+force_reconnect:
+  name: Force Reconnect
+  description: Force all heaters (or specific heater) to disconnect and reconnect through the best available proxy. Use this when heaters are stuck on a weak proxy.
+  target:
+    entity:
+      integration: hass_ensto_ble
+      domain: sensor
+
+unpair_device:
+  name: Unpair Device
+  description: Clear BLE bonding keys for a device. Use this to fix AuthenticationFailed errors caused by mismatched bonding between adapters. After unpair, the device will re-pair on next connection.
+  target:
+    entity:
+      integration: hass_ensto_ble
+      domain: sensor
+
+wait_for_sync_button:
+  name: Wait for Sync Button
+  description: >
+    Smart sync button helper. Disconnects the heater, waits up to 5 minutes for you to press
+    the sync button, and automatically connects via the preferred proxy (gl-s10) when detected.
+    Sends a persistent notification when done. Use this instead of manually timing the sync button.
+  target:
+    entity:
+      integration: hass_ensto_ble
+      domain: sensor

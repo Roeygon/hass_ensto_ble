@@ -12,10 +12,12 @@ from homeassistant.helpers import device_registry as dr
 from asyncio import sleep
 
 from .base_entity import EnstoBaseEntity
+from .ensto_thermostat_manager import _BLEDiagLogger
 
 from . import EnstoConfigEntry
 
-_LOGGER = logging.getLogger(__name__)
+# Use custom logger that redirects errors/warnings to diagnostic file
+_LOGGER = _BLEDiagLogger(__name__)
 
 async def async_setup_entry(
     hass: HomeAssistant, # Home Assistant instance
