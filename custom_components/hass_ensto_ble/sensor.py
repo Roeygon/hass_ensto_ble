@@ -89,37 +89,47 @@ async def async_setup_entry(
     """Set up sensors from a config entry."""
     manager = entry.runtime_data
     
-    # Check floor sensor availability
-    data = await manager.read_split_characteristic(REAL_TIME_INDICATION_UUID)
-    sensors = []
+    # Always create core sensors so polling starts even in SETUP_DEGRADED mode.
+    # Without this, no sensors are added when the initial read fails, polling never
+    # starts, and the manager never reconnects without a manual config entry reload.
+    sensors = [
+        EnstoTemperatureSensor(manager, "room"),
+        EnstoTemperatureSensor(manager, "target"),
+        EnstoStateSensor(manager, "relay"),
+        EnstoStateSensor(manager, "boost"),
+        EnstoModeSensor(manager, "active"),
+        EnstoModeSensor(manager, "heating"),
+        EnstoNumberSensor(manager, "boost_setpoint"),
+        EnstoNumberSensor(manager, "boost_remaining"),
+        EnstoNumberSensor(manager, "alarm"),
+        EnstoDateTimeSensor(manager),
+        EnstoPowerConsumptionSensor(manager),
+        EnstoNameSensor(manager),
+        EnstoCurrentPowerSensor(manager),
+        EnstoEnergySensor(manager),
+        EnstoDisconnectSensor(manager),  # BLE disconnection tracking
+        EnstoRSSISensor(manager),  # BLE signal strength
+        EnstoProxySensor(manager),  # Bluetooth proxy source
+    ]
 
-    if data:
-        parsed_data = manager.parse_real_time_indication(data)
-
-        # Add sensors
-        sensors.extend([
-            EnstoTemperatureSensor(manager, "room"),
-            EnstoTemperatureSensor(manager, "target"),
-            EnstoStateSensor(manager, "relay"),
-            EnstoStateSensor(manager, "boost"),
-            EnstoModeSensor(manager, "active"),
-            EnstoModeSensor(manager, "heating"),
-            EnstoNumberSensor(manager, "boost_setpoint"),
-            EnstoNumberSensor(manager, "boost_remaining"),
-            EnstoNumberSensor(manager, "alarm"),
-            EnstoDateTimeSensor(manager),
-            EnstoPowerConsumptionSensor(manager),
-            EnstoNameSensor(manager),
-            EnstoCurrentPowerSensor(manager),
-            EnstoEnergySensor(manager),
-            EnstoDisconnectSensor(manager),  # BLE disconnection tracking
-            EnstoRSSISensor(manager),  # BLE signal strength
-            EnstoProxySensor(manager),  # Bluetooth proxy source
-        ])
-
-        # Add floor sensor only if value exists and is non-zero
-        if parsed_data.get("floor_temperature", 0) != 0:
-            sensors.append(EnstoTemperatureSensor(manager, "floor"))
+    # Add floor sensor only if the initial read shows a non-zero floor temperature.
+    # If the device is unreachable at setup (SETUP_DEGRADED), we skip floor sensor;
+    # it will be added on the next successful config entry reload.
+    # Wrapped in try/except: read_split_characteristic re-raises BleakError on GATT failure.
+    # Without this guard, a BLE error here kills the entire platform setup — async_add_entities
+    # is never reached, zero sensors are registered, polling never starts, entities stuck
+    # unavailable until manual reload. The floor sensor miss is acceptable; polling recovery isn't.
+    try:
+        data = await manager.read_split_characteristic(REAL_TIME_INDICATION_UUID)
+        if data:
+            parsed_data = manager.parse_real_time_indication(data)
+            if parsed_data.get("floor_temperature", 0) != 0:
+                sensors.append(EnstoTemperatureSensor(manager, "floor"))
+    except Exception as e:
+        _LOGGER.debug(
+            "Floor sensor check failed for %s during setup, skipping (will retry on next reload): %s",
+            manager.mac_address, e
+        )
 
     async_add_entities(sensors, True)
 
@@ -292,28 +302,48 @@ class EnstoDateTimeSensor(EnstoBaseSensor):
                 ha_utc = dt_util.utcnow()
                 time_diff = abs(ha_utc - device_utc)
                 
-                # Show notification if time difference is more than 1 minute
+                # Auto-sync time if difference is more than 1 minute
                 if time_diff > timedelta(minutes=1):
-                    if not self._alert_shown:
-                        # Get device name for notification
-                        device_name = self._manager.device_name or "Unknown Device"
-                        
-                        await self.hass.services.async_call(
-                            "persistent_notification",
-                            "create",
-                            {
-                                "title": f"Time Mismatch Detected - {device_name}",
-                                "message": (
-                                    f"Device {device_name} ({self._manager.mac_address}) time "
-                                    f"(UTC: {device_utc.strftime('%-d.%-m.%Y %-H:%M:%S')}) "
-                                    f"differs from Home Assistant time "
-                                    f"(UTC: {ha_utc.strftime('%-d.%-m.%Y %-H:%M:%S')}). "
-                                    "Use the Set device time service in Developer tools to synchronize."
-                                ),
-                                "notification_id": f"ensto_time_{self._manager.mac_address}"
-                            }
+                    device_name = self._manager.device_name or "Unknown Device"
+                    _LOGGER.warning(
+                        "Time mismatch on %s: device UTC %s vs HA UTC %s (drift %s) — auto-syncing",
+                        device_name,
+                        device_utc.strftime("%-d.%-m.%Y %-H:%M:%S"),
+                        ha_utc.strftime("%-d.%-m.%Y %-H:%M:%S"),
+                        time_diff,
+                    )
+                    try:
+                        # Read DST settings to preserve timezone offset
+                        ha_tz = dt_util.DEFAULT_TIME_ZONE
+                        current_dst = await self._manager.read_daylight_saving()
+                        dst_enabled = current_dst.get("enabled", False) if current_dst else False
+
+                        if dst_enabled:
+                            january_utc = ha_utc.replace(month=1, day=15)
+                            tz_offset = int(january_utc.astimezone(ha_tz).utcoffset().total_seconds() / 60)
+                        else:
+                            tz_offset = int(ha_utc.astimezone(ha_tz).utcoffset().total_seconds() / 60)
+
+                        success = await self._manager.write_date_and_time(
+                            ha_utc.year, ha_utc.month, ha_utc.day,
+                            ha_utc.hour, ha_utc.minute, ha_utc.second,
                         )
-                        self._alert_shown = True
+                        if success:
+                            await self._manager.write_daylight_saving(
+                                enabled=dst_enabled,
+                                winter_to_summer=60,
+                                summer_to_winter=60,
+                                timezone_offset=tz_offset,
+                            )
+                            _LOGGER.info(
+                                "Auto-synced time for %s (drift was %s)",
+                                device_name, time_diff,
+                            )
+                            self._alert_shown = False
+                        else:
+                            _LOGGER.error("Auto-sync time failed for %s", device_name)
+                    except Exception as sync_err:
+                        _LOGGER.error("Auto-sync time error for %s: %s", device_name, sync_err)
                 else:
                     # Reset alert flag if times are in sync
                     self._alert_shown = False
@@ -380,7 +410,7 @@ class EnstoNameSensor(EnstoBaseSensor):
         super().__init__(manager, "name")
         self._attr_name = "Name"
         self._attr_unique_id = f"{dr.format_mac(self._manager.mac_address)}_name"
-        self._attr_device_class = "name"  # Custom device class for targeting in services
+        # No device_class: "name" is not a valid SensorDeviceClass; entity_category DIAGNOSTIC is sufficient
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
         self._data_key = "device_name"
         self._attr_native_value = self._manager.device_name
@@ -416,21 +446,25 @@ class EnstoCurrentPowerSensor(EnstoBaseEntity, SensorEntity):
 
     async def async_update(self) -> None:
         """Update the current power consumption value."""
-        # Read heating power setting
-        heating_power_result = await self._manager.read_heating_power()
-        if heating_power_result:
-            self._heating_power = heating_power_result['heating_power']
-        
-        # Calculate power if heating power is configured
-        if self._heating_power and self._heating_power > 0:
-            data = await self._manager.read_split_characteristic(REAL_TIME_INDICATION_UUID)
-            if data:
-                parsed_data = self._manager.parse_real_time_indication(data)
-                relay_active = parsed_data.get("relay_active", False)
-                self._attr_native_value = self._heating_power if relay_active else 0
+        try:
+            # Read heating power setting
+            heating_power_result = await self._manager.read_heating_power()
+            if heating_power_result:
+                self._heating_power = heating_power_result['heating_power']
+
+            # Calculate power if heating power is configured
+            if self._heating_power and self._heating_power > 0:
+                data = await self._manager.read_split_characteristic(REAL_TIME_INDICATION_UUID)
+                if data:
+                    parsed_data = self._manager.parse_real_time_indication(data)
+                    relay_active = parsed_data.get("relay_active", False)
+                    self._attr_native_value = self._heating_power if relay_active else 0
+                else:
+                    self._attr_native_value = None
             else:
                 self._attr_native_value = None
-        else:
+        except Exception as e:
+            _LOGGER.debug("Error updating current power sensor: %s", e)
             self._attr_native_value = None
 
 class EnstoEnergySensor(EnstoBaseEntity, SensorEntity, RestoreEntity):
@@ -593,9 +627,11 @@ class EnstoRSSISensor(EnstoBaseEntity, SensorEntity):
         Shows actual connection RSSI when connected, falls back to advertisement RSSI.
         """
         try:
-            # Prefer actual connection RSSI (tracked during connect/reconnect)
-            if self._manager._last_rssi is not None and self._manager._was_connected:
-                self._attr_native_value = self._manager._last_rssi
+            # Use actual connection RSSI when available (set at connect time, not advertisement source)
+            rssi = (self._manager._actual_connection_rssi if self._manager._actual_connection_proxy
+                    else self._manager._last_rssi)
+            if rssi is not None and self._manager._was_connected:
+                self._attr_native_value = rssi
             else:
                 # Fallback to advertisement RSSI
                 info = self._manager.get_ble_signal_info()
@@ -628,11 +664,14 @@ class EnstoProxySensor(EnstoBaseEntity, SensorEntity):
         Falls back to advertisement data if no connection established yet.
         """
         try:
-            # Use actual connection proxy (tracked during connect/reconnect)
-            if self._manager._last_proxy:
-                self._attr_native_value = self._manager._last_proxy
+            # Use actual connection proxy (set from _current_connection_source when connect() succeeds),
+            # falling back to advertisement source (_last_proxy) if not yet set.
+            proxy = self._manager._actual_connection_proxy or self._manager._last_proxy
+            rssi = self._manager._actual_connection_rssi if self._manager._actual_connection_proxy else self._manager._last_rssi
+            if proxy:
+                self._attr_native_value = proxy
                 self._attr_extra_state_attributes = {
-                    'connection_rssi': self._manager._last_rssi,
+                    'connection_rssi': rssi,
                     'connected': self._manager._was_connected,
                     'available_proxies': self._manager._available_proxies,
                 }

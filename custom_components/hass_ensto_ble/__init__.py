@@ -1,6 +1,7 @@
 """The Ensto BLE integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import voluptuous as vol
 
@@ -18,7 +19,7 @@ from .const import (
 )
 
 from .config_flow import CONF_CURRENCY, DEFAULT_CURRENCY
-from .ensto_thermostat_manager import EnstoThermostatManager, _BLEDiagLogger
+from .ensto_thermostat_manager import EnstoThermostatManager, _BLEDiagLogger, _write_ble_diag_log
 from .storage_manager import EnstoStorageManager
 
 # Use custom logger that redirects errors/warnings to diagnostic file
@@ -37,6 +38,7 @@ SERVICE_SET_CALENDAR_DAY = "set_calendar_day"
 SERVICE_DIAGNOSE_BLE = "diagnose_ble"
 SERVICE_FORCE_RECONNECT = "force_reconnect"
 SERVICE_UNPAIR_DEVICE = "unpair_device"
+SERVICE_WAIT_FOR_SYNC = "wait_for_sync_button"
 
 GET_DAY_SCHEMA = vol.Schema({
     vol.Required("day"): vol.Range(min=1, max=7)
@@ -70,32 +72,58 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
     try:
         # Initialize the thermostat manager
         manager = EnstoThermostatManager(hass, entry.data["mac_address"])
-        
-        # Setup scanner and verify connection
+
+        # Setup scanner and attempt initial connection
         manager.setup()
-        await manager.ensure_connection()
-        
-        # Store the manager instance in runtime_data
+
+        # Store the manager instance NOW so service calls work even if connection fails.
+        # This allows wait_for_sync_button to be called when bond corruption prevents setup.
         entry.runtime_data = manager
 
-        # Read device information
-        manager.sw_version = await manager.read_software_revision()
-        manager.hw_version = await manager.read_hardware_revision()
-
-        # Update config entry title with current info
-        title = f"{manager.model_number or 'Unknown Model'} {manager.device_name or entry.data['mac_address']}"
-        hass.config_entries.async_update_entry(entry, title=title)
-
-        # Initialize device currency from config flow
+        connection_ok = False
         try:
-            config_currency = entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY)
-            success = await manager.write_energy_unit(config_currency, 0.0)
-            
-            if not success:
-                _LOGGER.warning("Failed to set device currency")
-                
-        except Exception as e:
-            _LOGGER.warning("Failed to initialize device currency: %s", e)
+            await manager.ensure_connection()
+            connection_ok = True
+        except Exception as conn_err:
+            err_str = str(conn_err)
+            device_visible = bool(manager._available_proxies)  # Device was seen by at least one proxy
+
+            if device_visible:
+                # Device is advertising (visible to proxies) but connection failed.
+                # This covers bond corruption (AUTH_FAILED) and temporary failures.
+                # Run in degraded mode — entities show unavailable, services available.
+                # Periodic polling will reconnect once bond is fixed.
+                _LOGGER.warning(
+                    "Connection failed during setup for %s (%s) — "
+                    "integration running in degraded mode (device visible, bond issue likely). "
+                    "Use hass_ensto_ble.wait_for_sync_button to recover if needed.",
+                    entry.data["mac_address"], err_str[:60]
+                )
+                _write_ble_diag_log(
+                    f"SETUP_DEGRADED | {entry.data['mac_address']} | "
+                    f"Connection failed at startup: {err_str[:80]}"
+                )
+            else:
+                # Device not visible to any proxy (off, out of range) - retry later
+                raise ConfigEntryNotReady from conn_err
+
+        if connection_ok:
+            # Read device information (only possible when connected)
+            manager.sw_version = await manager.read_software_revision()
+            manager.hw_version = await manager.read_hardware_revision()
+
+            # Update config entry title with current info
+            title = f"{manager.model_number or 'Unknown Model'} {manager.device_name or entry.data['mac_address']}"
+            hass.config_entries.async_update_entry(entry, title=title)
+
+            # Initialize device currency from config flow
+            try:
+                config_currency = entry.data.get(CONF_CURRENCY, DEFAULT_CURRENCY)
+                success = await manager.write_energy_unit(config_currency, 0.0)
+                if not success:
+                    _LOGGER.warning("Failed to set device currency")
+            except Exception as e:
+                _LOGGER.warning("Failed to initialize device currency: %s", e)
 
         async def set_device_time(call: ServiceCall) -> None:
             """Set device time to match Home Assistant time."""
@@ -124,7 +152,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
                 # Get the entity registry entry for the target
                 entity_registry = er.async_get(hass)
                 entity_entry = entity_registry.async_get(entity_id)
-                
+                if entity_entry is None:
+                    _LOGGER.error("Entity %s not found in registry, skipping", entity_id)
+                    continue
+
                 # Get config entry id from entity entry
                 config_entry_id = entity_entry.config_entry_id
                 
@@ -392,13 +423,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
                 for config_entry in hass.config_entries.async_entries(DOMAIN):
                     manager = config_entry.runtime_data
                     try:
-                        # Clear cooldown to allow immediate reconnect
+                        # Clear cooldown and auth-failed adapter blacklist to allow immediate reconnect
                         manager._last_reconnect_attempt = None
+                        manager._auth_failed_adapters.clear()
 
                         if manager.client and manager.client.is_connected:
                             await manager.client.disconnect()
                         manager.client = None
                         manager._was_connected = False
+
+                        # Wait for heater to start advertising and for ESP32 proxies
+                        # to scan and relay the advertisement to HA before reconnecting.
+                        await asyncio.sleep(3.0)
 
                         await manager.connect()
                         _LOGGER.info(
@@ -434,13 +470,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
 
                 manager = config_entry.runtime_data
                 try:
-                    # Clear cooldown
+                    # Clear cooldown and auth-failed adapter blacklist
                     manager._last_reconnect_attempt = None
+                    manager._auth_failed_adapters.clear()
 
                     if manager.client and manager.client.is_connected:
                         await manager.client.disconnect()
                     manager.client = None
                     manager._was_connected = False
+
+                    # Wait for heater to start advertising and for ESP32 proxies
+                    # to scan and relay the advertisement to HA before reconnecting.
+                    await asyncio.sleep(3.0)
 
                     await manager.connect()
                     _LOGGER.info(
@@ -510,6 +551,167 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
                         manager.device_name or manager.mac_address, e
                     )
 
+        async def wait_for_sync_button(call: ServiceCall) -> None:
+            """Wait for sync button press and auto-connect via preferred proxy.
+
+            Instead of the user needing to time the sync button press perfectly,
+            this service:
+            1. Disconnects the heater and clears cooldowns
+            2. Sends a notification to press the sync button any time within 5 minutes
+            3. Polls the BLE advertisement for PAIRINGFLAG=1 every 5 seconds
+            4. When detected, immediately connects via gl-s10 (not hci0)
+            5. Sends a success/failure notification
+
+            This solves the problem of sync button pairings landing on hci0 instead of
+            the preferred ESP32 proxy, because the connection is initiated from the
+            HA side WHEN the heater is in pairing mode.
+            """
+            import asyncio as _asyncio
+
+            target_entity = call.data.get("entity_id")
+            if not target_entity:
+                _LOGGER.error("wait_for_sync_button requires a target entity")
+                return
+
+            if isinstance(target_entity, list):
+                entity_ids = [target_entity[0]]  # Only handle one at a time
+            else:
+                entity_ids = [target_entity]
+
+            entity_registry = er.async_get(hass)
+            entity_entry = entity_registry.async_get(entity_ids[0])
+            if not entity_entry:
+                _LOGGER.error("wait_for_sync_button: entity not found: %s", entity_ids[0])
+                return
+
+            config_entry_id = entity_entry.config_entry_id
+            config_entry = hass.config_entries.async_get_entry(config_entry_id)
+            if not config_entry or not hasattr(config_entry, 'runtime_data'):
+                _LOGGER.error("wait_for_sync_button: no manager for %s", entity_ids[0])
+                return
+
+            manager = config_entry.runtime_data
+            mac = manager.mac_address
+            device_name = manager.device_name or mac
+
+            # Clear cooldowns so gl-s10 is tried first on next connect
+            manager._auth_failed_adapters.clear()
+            manager._last_reconnect_attempt = None
+
+            # Disconnect current connection so heater is free
+            if manager.client and manager.client.is_connected:
+                try:
+                    await manager.client.disconnect()
+                except Exception:
+                    pass
+            manager.client = None
+            manager._was_connected = False
+
+            _write_ble_diag_log(
+                f"SYNC_BUTTON_WAIT | {mac} | Starting 5-minute wait for sync button press"
+            )
+
+            # Notify user
+            await hass.services.async_call(
+                "persistent_notification", "create",
+                {
+                    "title": f"Press sync button — {device_name}",
+                    "message": (
+                        f"**{device_name}** is ready for sync button pairing.\n\n"
+                        f"Press the **sync button** on the **{device_name}** heater within **5 minutes**.\n\n"
+                        f"The system will automatically connect via the correct proxy when the button is pressed."
+                    ),
+                    "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                }
+            )
+
+            MAX_WAIT = 300   # 5 minutes total
+            POLL = 5         # check every 5 seconds
+            elapsed = 0
+
+            while elapsed < MAX_WAIT:
+                await _asyncio.sleep(POLL)
+                elapsed += POLL
+
+                # Check if heater already reconnected (e.g. Factory Reset ID auth worked)
+                if manager.client and manager.client.is_connected:
+                    _write_ble_diag_log(
+                        f"SYNC_BUTTON_WAIT | {mac} | Heater already connected via {manager._last_proxy}, stopping wait"
+                    )
+                    await hass.services.async_call(
+                        "persistent_notification", "create",
+                        {
+                            "title": f"Already connected — {device_name}",
+                            "message": (
+                                f"**{device_name}** reconnected automatically via {manager._last_proxy}.\n"
+                                f"No sync button press was needed."
+                            ),
+                            "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                        }
+                    )
+                    return
+
+                # Check if heater is in pairing mode (sync button pressed)
+                if manager.is_in_pairing_mode():
+                    _write_ble_diag_log(
+                        f"SYNC_BUTTON_WAIT | {mac} | PAIRINGFLAG=1 detected after {elapsed}s — connecting immediately"
+                    )
+                    _LOGGER.info(
+                        "[%s] Sync button detected (PAIRINGFLAG=1) — connecting via preferred proxy",
+                        device_name
+                    )
+                    # Clear any lingering cooldowns right before connecting
+                    manager._auth_failed_adapters.clear()
+                    manager._last_reconnect_attempt = None
+                    try:
+                        await manager.connect()
+                        proxy = manager._last_proxy or "unknown proxy"
+                        _LOGGER.info(
+                            "[%s] Sync button pairing successful via %s",
+                            device_name, proxy
+                        )
+                        _write_ble_diag_log(
+                            f"SYNC_BUTTON_WAIT | {mac} | Successfully connected via {proxy} after sync button"
+                        )
+                        await hass.services.async_call(
+                            "persistent_notification", "create",
+                            {
+                                "title": f"Sync button paired — {device_name}",
+                                "message": (
+                                    f"**{device_name}** successfully paired via **{proxy}**!\n\n"
+                                    f"The bond is now persistent — sync button is not needed again unless "
+                                    f"the proxy loses its NVS (rare)."
+                                ),
+                                "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                            }
+                        )
+                        return
+                    except Exception as e:
+                        _LOGGER.warning(
+                            "[%s] Connect after sync button PAIRINGFLAG detection failed: %s",
+                            device_name, str(e)[:100]
+                        )
+                        _write_ble_diag_log(
+                            f"SYNC_BUTTON_WAIT | {mac} | Connect failed after PAIRINGFLAG: {str(e)[:80]}"
+                        )
+                        # Don't give up — keep waiting, user may press again
+
+            # Timeout
+            _write_ble_diag_log(
+                f"SYNC_BUTTON_WAIT | {mac} | Timeout after {MAX_WAIT}s — sync button not pressed"
+            )
+            await hass.services.async_call(
+                "persistent_notification", "create",
+                {
+                    "title": f"Sync button timeout — {device_name}",
+                    "message": (
+                        f"No sync button press detected on **{device_name}** after 5 minutes.\n\n"
+                        f"To try again: call `hass_ensto_ble.wait_for_sync_button` from Developer Tools."
+                    ),
+                    "notification_id": f"ensto_sync_wait_{mac.replace(':', '')}",
+                }
+            )
+
         # Only register services if they don't already exist
         if not hass.services.has_service(DOMAIN, SERVICE_SET_TIME):
             hass.services.async_register(
@@ -555,6 +757,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
                 unpair_device,
             )
 
+        if not hass.services.has_service(DOMAIN, SERVICE_WAIT_FOR_SYNC):
+            hass.services.async_register(
+                DOMAIN,
+                SERVICE_WAIT_FOR_SYNC,
+                wait_for_sync_button,
+            )
+
         # Set up the platforms
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         
@@ -583,6 +792,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> bo
         hass.services.async_remove(DOMAIN, SERVICE_SET_CALENDAR_DAY)
         hass.services.async_remove(DOMAIN, SERVICE_DIAGNOSE_BLE)
         hass.services.async_remove(DOMAIN, SERVICE_FORCE_RECONNECT)
+        hass.services.async_remove(DOMAIN, SERVICE_WAIT_FOR_SYNC)
+        hass.services.async_remove(DOMAIN, SERVICE_UNPAIR_DEVICE)
 
     return unload_ok
 

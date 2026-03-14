@@ -135,6 +135,9 @@ class EnstoFloorSensorSelect(EnstoBaseEntity, SelectEntity):
     async def async_select_option(self, option: str) -> None:
        """Change floor sensor type."""
        try:
+           if not self._manager.client or not self._manager.client.is_connected:
+               _LOGGER.debug("Floor sensor select: device not connected, skipping write")
+               return
            if option in FLOOR_SENSOR_CONFIG:
                params = FLOOR_SENSOR_CONFIG[option]
                
@@ -168,6 +171,8 @@ class EnstoFloorSensorSelect(EnstoBaseEntity, SelectEntity):
     async def async_update(self) -> None:
         """Update floor sensor type."""
         try:
+            if not self._manager.client or not self._manager.client.is_connected:
+                return
             result = await self._manager.client.read_gatt_char(FLOOR_SENSOR_TYPE_UUID)
             if result:
                 # Parse all values
