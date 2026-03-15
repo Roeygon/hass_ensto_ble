@@ -82,21 +82,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
 
         connection_ok = False
         try:
-            await manager.ensure_connection()
+            # Limit setup to 45 s so HA's ~60 s watchdog never cancels us.
+            # CancelledError / TimeoutError → degraded mode, not setup_error.
+            await asyncio.wait_for(manager.ensure_connection(), timeout=45)
             connection_ok = True
-        except Exception as conn_err:
+        except (Exception, asyncio.CancelledError) as conn_err:
             err_str = str(conn_err)
             device_visible = bool(manager._available_proxies)  # Device was seen by at least one proxy
 
-            if device_visible:
+            if isinstance(conn_err, (asyncio.TimeoutError, asyncio.CancelledError)):
+                # Timed out or cancelled — treat as degraded (polling will reconnect)
+                _LOGGER.warning(
+                    "Setup connection timed out for %s — "
+                    "integration running in degraded mode. Polling will reconnect.",
+                    entry.data["mac_address"]
+                )
+                _write_ble_diag_log(
+                    f"SETUP_DEGRADED | {entry.data['mac_address']} | "
+                    f"Setup timed out (45 s limit)"
+                )
+            elif device_visible:
                 # Device is advertising (visible to proxies) but connection failed.
                 # This covers bond corruption (AUTH_FAILED) and temporary failures.
                 # Run in degraded mode — entities show unavailable, services available.
                 # Periodic polling will reconnect once bond is fixed.
                 _LOGGER.warning(
                     "Connection failed during setup for %s (%s) — "
-                    "integration running in degraded mode (device visible, bond issue likely). "
-                    "Use hass_ensto_ble.wait_for_sync_button to recover if needed.",
+                    "integration running in degraded mode (device visible, bond issue likely).",
                     entry.data["mac_address"], err_str[:60]
                 )
                 _write_ble_diag_log(

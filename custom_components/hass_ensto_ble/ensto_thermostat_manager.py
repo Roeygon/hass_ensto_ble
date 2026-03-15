@@ -31,7 +31,7 @@ MIN_RSSI_IMPROVEMENT_FOR_RECONNECT = 10  # dB
 RECONNECT_COOLDOWN_SECONDS = 300  # 5 minutes
 
 # Circuit breaker: stop bond-corrupt loops that would otherwise run forever and slow HA
-BOND_CORRUPT_MAX_CYCLES = 5       # Stop after this many consecutive unpair cycles
+BOND_CORRUPT_MAX_CYCLES = 3       # Stop after this many consecutive unpair cycles
 BOND_CORRUPT_BACKOFF_MINUTES = 30  # Auto-retry after this many minutes
 
 # Proxy sources to exclude from selection (e.g., internal Bluetooth adapters)
