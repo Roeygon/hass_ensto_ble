@@ -53,6 +53,20 @@ PROXY_NVS_ERASE_BUTTONS: dict[str, str] = {
     "bedroom": "button.esp_ensto_bedroom_erase_ble_bonds",
 }
 
+# ESP32 proxy restart buttons — pressed during auto-recovery to fully reset BLE stack
+# After restart the proxy comes back with clean state, improving fresh-pair success rate
+PROXY_RESTART_BUTTONS: dict[str, str] = {
+    "gl-s10": "button.bluetooth_glinet_gl_s10_restart",
+    "bedroom": "button.esp_ensto_bedroom_restart",
+}
+
+# Seconds to wait after restarting a proxy before attempting fresh connection
+PROXY_RESTART_WAIT_SECONDS = 90
+
+# AUTH_FAILED cooldown to use during startup grace period (much shorter than runtime cooldown)
+# At startup, bond mismatches are expected and self-heal quickly; 600s would cause a 10-min dead zone
+STARTUP_AUTH_FAILED_COOLDOWN = 30
+
 # BLE diagnostic log file
 BLE_DIAG_LOG_PATH = "/config/logs/ensto_ble_diagnostics.log"
 
@@ -169,10 +183,11 @@ _LOGGER = _BLEDiagLogger(__name__)
 class EnstoThermostatManager:
     """Manager for Ensto BLE thermostats."""
 
-    def __init__(self, hass: HomeAssistant, mac_address: str) -> None:
+    def __init__(self, hass: HomeAssistant, mac_address: str, config_entry_id: Optional[str] = None) -> None:
         """Initialize the manager."""
         self.hass = hass
         self.mac_address = mac_address
+        self.config_entry_id = config_entry_id
         self.client: Optional[BleakClient] = None
         self._connect_lock = asyncio.Lock()
         self.scanner = None
@@ -203,8 +218,9 @@ class EnstoThermostatManager:
         self._vacation_supported: Optional[bool] = None  # Track if device supports vacation characteristic
         self._unpair_in_progress: bool = False  # Guard against concurrent unpair tasks (double-trigger bug)
         self._bond_corrupt_cycle_count: int = 0  # Consecutive bond-corrupt → unpair cycles
-        self._bond_corrupt_stopped: bool = False  # Circuit breaker: too many cycles, needs sync button
+        self._bond_corrupt_stopped: bool = False  # Circuit breaker: too many cycles
         self._bond_corrupt_stopped_at: Optional[datetime] = None
+        self._auto_recovery_attempts: int = 0  # How many proxy-restart recoveries have been tried
 
     def _is_in_startup_grace_period(self) -> bool:
         """Check if we're still in the startup grace period."""
@@ -701,40 +717,130 @@ class EnstoThermostatManager:
                 _write_ble_diag_log(
                     f"BOND_CORRUPT | {device_id} | "
                     f"CIRCUIT BREAKER: pausing after {self._bond_corrupt_cycle_count} cycles. "
-                    f"Sync button needed on heater (short press until LED blinks). "
-                    f"Auto-retry in {BOND_CORRUPT_BACKOFF_MINUTES} min.",
+                    f"Triggering auto-recovery (proxy restart + config reload). "
+                    f"Auto-retry in {BOND_CORRUPT_BACKOFF_MINUTES} min if recovery fails.",
                     level="ERROR"
                 )
                 _LOGGER.error(
                     "[%s] Bond corruption loop stopped after %d cycles. "
-                    "Press the sync button on the heater (short press until LED blinks). "
-                    "Will auto-retry in %d minutes.",
-                    device_id, self._bond_corrupt_cycle_count, BOND_CORRUPT_BACKOFF_MINUTES
+                    "Triggering automatic recovery (proxy restart + integration reload).",
+                    device_id, self._bond_corrupt_cycle_count
                 )
-                try:
-                    heater_name = self.device_name or self.mac_address
-                    await self.hass.services.async_call(
-                        "persistent_notification",
-                        "create",
-                        {
-                            "message": (
-                                f"**{heater_name}** is stuck in a BLE bond corruption loop and has been paused.\n\n"
-                                f"**Action required:** Press the **sync button** on the heater "
-                                f"(short press until LED blinks) to clear its BLE bond.\n\n"
-                                f"Connection attempts will auto-resume in {BOND_CORRUPT_BACKOFF_MINUTES} minutes, "
-                                f"or restart HA to retry immediately."
-                            ),
-                            "title": f"Ensto heater needs attention: {heater_name}",
-                            "notification_id": f"ensto_bond_{self.mac_address.replace(':', '_')}",
-                        }
+                if self._auto_recovery_attempts == 0 and self.config_entry_id:
+                    # First failure: attempt automatic recovery before bothering the user
+                    self._auto_recovery_attempts += 1
+                    self.hass.async_create_task(
+                        self._do_auto_recovery(),
+                        name=f"ensto_auto_recovery_{self.mac_address}"
                     )
-                except Exception:
-                    pass
+                else:
+                    # Recovery already attempted (or no entry ID to reload) — notify user
+                    heater_name = self.device_name or self.mac_address
+                    try:
+                        await self.hass.services.async_call(
+                            "persistent_notification",
+                            "create",
+                            {
+                                "message": (
+                                    f"**{heater_name}** is stuck in a BLE bond corruption loop.\n\n"
+                                    f"Automatic recovery was attempted but did not resolve the issue.\n\n"
+                                    f"**Try:** Reload the Ensto integration, or restart Home Assistant."
+                                ),
+                                "title": f"Ensto heater needs attention: {heater_name}",
+                                "notification_id": f"ensto_bond_{self.mac_address.replace(':', '_')}",
+                            }
+                        )
+                    except Exception:
+                        pass
 
         except Exception as e:
             _LOGGER.debug("[%s] Auto-unpair failed (will retry on next auth error): %s", device_id, e)
         finally:
             self._unpair_in_progress = False
+
+    async def _do_auto_recovery(self) -> None:
+        """Restart relevant ESP32 proxies then reload this config entry.
+
+        Called when the bond-corrupt circuit breaker trips.  The sequence:
+        1. Erase NVS bonds on every proxy this heater has recently seen.
+        2. Restart those proxies so their BLE stacks come up completely fresh.
+        3. Wait for the proxy to re-initialize (PROXY_RESTART_WAIT_SECONDS).
+        4. Reload our own config entry — creates a fresh EnstoThermostatManager
+           with empty _auth_failed_adapters and _bond_corrupt state, so the
+           next setup attempt starts from a clean slate.
+        """
+        device_id = self._get_device_identifier()
+        entry_id = self.config_entry_id
+        _write_ble_diag_log(
+            f"AUTO_RECOVERY | {self.mac_address} | "
+            f"Starting: erase NVS bonds → restart proxies → reload config entry"
+        )
+
+        # Collect the non-excluded proxies this heater has recently seen
+        relevant_proxies = [
+            p["proxy"] for p in self._available_proxies
+            if not any(ex.lower() in p["proxy"].lower() for ex in EXCLUDED_PROXY_PATTERNS)
+        ]
+
+        # Step 1: Erase NVS bonds on relevant proxies
+        for pattern, entity_id in PROXY_NVS_ERASE_BUTTONS.items():
+            for proxy_name in relevant_proxies:
+                if pattern.lower() in proxy_name.lower():
+                    _write_ble_diag_log(
+                        f"AUTO_RECOVERY | {self.mac_address} | "
+                        f"Erasing NVS bonds on {proxy_name} via {entity_id}"
+                    )
+                    try:
+                        await self.hass.services.async_call(
+                            "button", "press", {"entity_id": entity_id}
+                        )
+                    except Exception as e:
+                        _LOGGER.debug("[%s] AUTO_RECOVERY: NVS erase failed for %s: %s", device_id, entity_id, e)
+                    break
+
+        await asyncio.sleep(2)  # Brief pause between erase and restart
+
+        # Step 2: Restart relevant proxies
+        restarted = set()
+        for pattern, entity_id in PROXY_RESTART_BUTTONS.items():
+            for proxy_name in relevant_proxies:
+                if pattern.lower() in proxy_name.lower() and pattern not in restarted:
+                    _write_ble_diag_log(
+                        f"AUTO_RECOVERY | {self.mac_address} | "
+                        f"Restarting proxy {proxy_name} via {entity_id}"
+                    )
+                    try:
+                        await self.hass.services.async_call(
+                            "button", "press", {"entity_id": entity_id}
+                        )
+                        restarted.add(pattern)
+                    except Exception as e:
+                        _LOGGER.debug("[%s] AUTO_RECOVERY: proxy restart failed for %s: %s", device_id, entity_id, e)
+                    break
+
+        if not restarted:
+            _write_ble_diag_log(
+                f"AUTO_RECOVERY | {self.mac_address} | "
+                f"No restartable proxy found in {relevant_proxies} — skipping restart wait"
+            )
+        else:
+            # Step 3: Wait for proxies to restart and re-initialize BLE stack
+            _write_ble_diag_log(
+                f"AUTO_RECOVERY | {self.mac_address} | "
+                f"Waiting {PROXY_RESTART_WAIT_SECONDS}s for proxy to restart..."
+            )
+            await asyncio.sleep(PROXY_RESTART_WAIT_SECONDS)
+
+        # Step 4: Reload config entry — creates fresh manager, resets all bond state
+        if entry_id:
+            _write_ble_diag_log(
+                f"AUTO_RECOVERY | {self.mac_address} | "
+                f"Reloading config entry {entry_id}"
+            )
+            try:
+                await self.hass.config_entries.async_reload(entry_id)
+            except Exception as e:
+                _LOGGER.debug("[%s] AUTO_RECOVERY: config entry reload failed: %s", device_id, e)
 
     async def _unpair_on_all_proxies(self) -> None:
         """Unpair device via every visible proxy to clear stale bonds on all adapters.
@@ -875,6 +981,7 @@ class EnstoThermostatManager:
             # Reset circuit breaker so connection attempts resume after manual unpair
             self._bond_corrupt_cycle_count = 0
             self._bond_corrupt_stopped = False
+            self._auto_recovery_attempts = 0
 
             # Need a connection to unpair
             if not self.client or not self.client.is_connected:
@@ -957,7 +1064,14 @@ class EnstoThermostatManager:
                 auth_failed_recently = False
                 if source_name in self._auth_failed_adapters:
                     failed_time = self._auth_failed_adapters[source_name]
-                    if (datetime.now() - failed_time).total_seconds() < self._auth_failed_cooldown:
+                    # Use shorter cooldown during startup: bond mismatches are expected
+                    # at startup and a 10-minute avoidance would leave the heater stranded.
+                    cooldown = (
+                        STARTUP_AUTH_FAILED_COOLDOWN
+                        if self._is_in_startup_grace_period()
+                        else self._auth_failed_cooldown
+                    )
+                    if (datetime.now() - failed_time).total_seconds() < cooldown:
                         auth_failed_recently = True
                     else:
                         # Cooldown expired, remove from failed list
@@ -1298,6 +1412,7 @@ class EnstoThermostatManager:
                 if self._bond_corrupt_cycle_count > 0 or self._bond_corrupt_stopped:
                     self._bond_corrupt_cycle_count = 0
                     self._bond_corrupt_stopped = False
+                    self._auto_recovery_attempts = 0  # Allow future auto-recovery if needed
                     _write_ble_diag_log(
                         f"BOND_CORRUPT | {self.mac_address} | Circuit breaker reset — full connection verified"
                     )
@@ -1337,28 +1452,37 @@ class EnstoThermostatManager:
                     failed_source = self._current_connection_source
                     if failed_source:
                         self._auth_failed_adapters[failed_source] = datetime.now()
+                        effective_cooldown = (
+                            STARTUP_AUTH_FAILED_COOLDOWN
+                            if self._is_in_startup_grace_period()
+                            else self._auth_failed_cooldown
+                        )
                         _write_ble_diag_log(
                             f"AUTH_FAILED | {self.mac_address} | Source: {failed_source} | "
-                            f"Will avoid this adapter for {self._auth_failed_cooldown}s"
+                            f"Will avoid this adapter for {effective_cooldown}s"
                         )
                         # Press the proxy's NVS bond erase button so the stale bond
-                        # is gone before the cooldown expires and we retry via this proxy
-                        for pattern, entity_id in PROXY_NVS_ERASE_BUTTONS.items():
-                            if pattern.lower() in failed_source.lower():
-                                _write_ble_diag_log(
-                                    f"AUTH_FAILED | {self.mac_address} | "
-                                    f"Erasing NVS bonds on {failed_source} via {entity_id}"
-                                )
-                                try:
-                                    self.hass.async_create_task(
-                                        self.hass.services.async_call(
-                                            "button", "press",
-                                            {"entity_id": entity_id},
-                                        )
+                        # is gone before the cooldown expires and we retry via this proxy.
+                        # Skip during startup grace period: the proxy is already fresh after
+                        # restart, and erasing NVS at startup would destroy bonds for other
+                        # heaters that just successfully paired via the same proxy.
+                        if not self._is_in_startup_grace_period():
+                            for pattern, entity_id in PROXY_NVS_ERASE_BUTTONS.items():
+                                if pattern.lower() in failed_source.lower():
+                                    _write_ble_diag_log(
+                                        f"AUTH_FAILED | {self.mac_address} | "
+                                        f"Erasing NVS bonds on {failed_source} via {entity_id}"
                                     )
-                                except Exception:
-                                    pass
-                                break
+                                    try:
+                                        self.hass.async_create_task(
+                                            self.hass.services.async_call(
+                                                "button", "press",
+                                                {"entity_id": entity_id},
+                                            )
+                                        )
+                                    except Exception:
+                                        pass
+                                    break
 
                 self._current_connection_source = None
                 self.client = None

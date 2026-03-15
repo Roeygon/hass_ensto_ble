@@ -71,7 +71,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: EnstoConfigEntry) -> boo
 
     try:
         # Initialize the thermostat manager
-        manager = EnstoThermostatManager(hass, entry.data["mac_address"])
+        manager = EnstoThermostatManager(hass, entry.data["mac_address"], config_entry_id=entry.entry_id)
 
         # Setup scanner and attempt initial connection
         manager.setup()
